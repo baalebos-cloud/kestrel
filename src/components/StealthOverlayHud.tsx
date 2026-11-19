@@ -1,0 +1,499 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  Copy,
+  Check,
+  Eye,
+  EyeOff,
+  ExternalLink,
+  Maximize2,
+  Minimize2,
+  SlidersHorizontal,
+  Sparkles,
+} from 'lucide-react';
+import type { CoachingAnswer, OverlaySettings } from '../types';
+import { ArchitectureDiagramView } from './ArchitectureDiagramView';
+
+interface StealthOverlayHudProps {
+  answer: CoachingAnswer | null;
+  activeQuestion?: string | null;
+  streamingText?: string;
+  isGenerating: boolean;
+  isListening?: boolean;
+  liveTranscriptPreview?: string;
+  settings: OverlaySettings;
+  onUpdateSettings: (patch: Partial<OverlaySettings>) => void;
+  onEscalateDeepThinking: (question: string) => void;
+}
+
+export const StealthOverlayHud: React.FC<StealthOverlayHudProps> = ({
+  answer,
+  activeQuestion = null,
+  streamingText = '',
+  isGenerating,
+  isListening = false,
+  liveTranscriptPreview = '',
+  settings,
+  onUpdateSettings,
+  onEscalateDeepThinking,
+}) => {
+  const [copiedCode, setCopiedCode] = useState(false);
+  const [showAppearance, setShowAppearance] = useState(false);
+  const [pipActive, setPipActive] = useState(false);
+  const [pipNotice, setPipNotice] = useState<string | null>(null);
+
+  const handleCopyCode = useCallback(async (code: string) => {
+    try {
+      await navigator.clipboard.writeText(code);
+      setCopiedCode(true);
+      setTimeout(() => setCopiedCode(false), 1800);
+    } catch {
+      // Clipboard fallback
+    }
+  }, []);
+
+  // Global panic-hide hotkey: Alt+H
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.altKey && e.key.toLowerCase() === 'h') {
+        e.preventDefault();
+        onUpdateSettings({ panicHidden: !settings.panicHidden });
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onUpdateSettings, settings.panicHidden]);
+
+  const openDocumentPiP = useCallback(async () => {
+    setPipNotice(null);
+    const docPip = (
+      window as unknown as {
+        documentPictureInPicture?: {
+          requestWindow: (opts?: { width?: number; height?: number }) => Promise<Window>;
+        };
+      }
+    ).documentPictureInPicture;
+
+    if (!docPip) {
+      setPipNotice(
+        'Floating PiP requires Chrome/Edge desktop. On mobile or Safari, use Standalone PWA mode on your phone.'
+      );
+      return;
+    }
+
+    try {
+      const pipWin = await docPip.requestWindow({ width: 420, height: 340 });
+      pipWin.document.body.style.margin = '0';
+      pipWin.document.body.style.background = '#090C10';
+      pipWin.document.body.style.color = '#F3F6FA';
+      pipWin.document.body.style.fontFamily = 'system-ui, -apple-system, sans-serif';
+      pipWin.document.body.style.padding = '16px';
+
+      const renderIntoPip = () => {
+        const container = pipWin.document.getElementById('pip-root');
+        if (!container) return;
+        const heading = answer?.question || 'Waiting for next interviewer question...';
+        const script =
+          answer?.spokenAnswer ||
+          'Start listening in the main tab. New answers will mirror here automatically.';
+        const bullets = (answer?.keyBullets || [])
+          .map((b) => `<li style="margin:4px 0;color:#CBD5E1;">${b}</li>`)
+          .join('');
+        container.innerHTML = `
+          <div style="font-size:11px;color:#38BDF8;margin-bottom:6px;letter-spacing:0.02em;">
+            KESTREL STEALTH TELEPROMPTER
+          </div>
+          <div style="font-size:13px;font-weight:600;color:#94A3B8;margin-bottom:10px;">
+            ${heading.replace(/</g, '&lt;')}
+          </div>
+          <div style="font-size:${settings.fontSize}px;line-height:1.55;color:#F8FAFC;margin-bottom:12px;">
+            ${script.replace(/</g, '&lt;')}
+          </div>
+          ${bullets ? `<ul style="padding-left:18px;font-size:12px;margin:0;">${bullets}</ul>` : ''}
+        `;
+      };
+
+      const rootDiv = pipWin.document.createElement('div');
+      rootDiv.id = 'pip-root';
+      pipWin.document.body.appendChild(rootDiv);
+      renderIntoPip();
+      setPipActive(true);
+
+      pipWin.addEventListener('pagehide', () => {
+        setPipActive(false);
+      });
+    } catch {
+      setPipNotice('Unable to open floating PiP window in this browser frame.');
+    }
+  }, [answer, settings.fontSize]);
+
+  if (settings.panicHidden) {
+    return (
+      <div className="flex items-center justify-between rounded-xl border border-slate-800 bg-[#11161E] px-4 py-3">
+        <span className="text-xs text-slate-400">
+          Teleprompter concealed (Alt+H to restore)
+        </span>
+        <button
+          type="button"
+          onClick={() => onUpdateSettings({ panicHidden: false })}
+          className="inline-flex min-h-[40px] items-center gap-2 rounded-lg border border-slate-700 bg-[#1A212D] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-slate-600"
+        >
+          <Eye className="h-3.5 w-3.5 text-sky-400" />
+          Restore Overlay
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <section
+      aria-label="Live Teleprompter Overlay"
+      style={{ opacity: settings.stealthOverlayActive ? settings.opacity : 1 }}
+      className={`rounded-xl border transition-all duration-200 ${
+        settings.stealthOverlayActive
+          ? 'border-sky-500/30 bg-[#0B0F15]/90 backdrop-blur-xl shadow-2xl'
+          : 'border-slate-800 bg-[#11161E]'
+      }`}
+    >
+      {/* Minimal Overlay Controls Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 px-4 py-2.5">
+        <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-400">
+          <span className="font-medium text-slate-200 whitespace-nowrap">Teleprompter HUD</span>
+          {answer && !isGenerating && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span className="capitalize whitespace-nowrap">
+                {answer.category.replace('_', ' ')}
+              </span>
+              <span aria-hidden="true" className="hidden sm:inline">
+                ·
+              </span>
+              <span className="hidden sm:inline font-mono text-[11px] whitespace-nowrap">
+                {answer.modelUsed}
+              </span>
+              {typeof answer.firstTokenMs === 'number' && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span
+                    className="font-mono text-[11px] text-sky-400 tabular-nums whitespace-nowrap"
+                    title={
+                      typeof answer.totalMs === 'number'
+                        ? `First words in ${(answer.firstTokenMs / 1000).toFixed(1)}s · Full answer in ${(answer.totalMs / 1000).toFixed(1)}s`
+                        : undefined
+                    }
+                  >
+                    {(answer.firstTokenMs / 1000).toFixed(1)}s first word
+                  </span>
+                </>
+              )}
+            </>
+          )}
+          {isGenerating && (
+            <>
+              <span aria-hidden="true">·</span>
+              <span className="text-sky-400 whitespace-nowrap">
+                {streamingText.trim() ? 'Streaming live' : 'Drafting opener...'}
+              </span>
+            </>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setShowAppearance((v) => !v)}
+            aria-expanded={showAppearance}
+            aria-label="Overlay display settings"
+            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-800 hover:text-white"
+          >
+            <SlidersHorizontal className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">Display</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              onUpdateSettings({ stealthOverlayActive: !settings.stealthOverlayActive })
+            }
+            className={`inline-flex min-h-[40px] items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors ${
+              settings.stealthOverlayActive
+                ? 'bg-sky-500/15 text-sky-300'
+                : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+            }`}
+          >
+            {settings.stealthOverlayActive ? (
+              <Minimize2 className="h-3.5 w-3.5" />
+            ) : (
+              <Maximize2 className="h-3.5 w-3.5" />
+            )}
+            <span>{settings.stealthOverlayActive ? 'Translucent On' : 'Translucent'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={openDocumentPiP}
+            aria-label={pipActive ? 'Floating PiP open' : 'Open floating PiP overlay'}
+            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-800 hover:text-white"
+          >
+            <ExternalLink className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">{pipActive ? 'PiP Open' : 'Float PiP'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onUpdateSettings({ panicHidden: true })}
+            title="Hide immediately (Alt+H)"
+            aria-label="Hide overlay (Alt+H)"
+            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-800 hover:text-white"
+          >
+            <EyeOff className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">Hide</span>
+          </button>
+        </div>
+      </div>
+
+      {showAppearance && (
+        <div className="grid grid-cols-1 gap-4 border-b border-slate-800/80 bg-[#090C10]/80 px-4 py-3 sm:grid-cols-3">
+          <label className="flex flex-col gap-1.5 text-xs text-slate-400">
+            <span className="flex justify-between">
+              <span>Overlay Opacity</span>
+              <span className="font-mono tabular-nums text-slate-200">
+                {Math.round(settings.opacity * 100)}%
+              </span>
+            </span>
+            <input
+              type="range"
+              min={0.35}
+              max={0.98}
+              step={0.05}
+              value={settings.opacity}
+              onChange={(e) => onUpdateSettings({ opacity: Number(e.target.value) })}
+              className="accent-sky-400"
+            />
+          </label>
+
+          <label className="flex flex-col gap-1.5 text-xs text-slate-400">
+            <span className="flex justify-between">
+              <span>Teleprompter Text</span>
+              <span className="font-mono tabular-nums text-slate-200">{settings.fontSize}px</span>
+            </span>
+            <input
+              type="range"
+              min={14}
+              max={22}
+              step={1}
+              value={settings.fontSize}
+              onChange={(e) => onUpdateSettings({ fontSize: Number(e.target.value) })}
+              className="accent-sky-400"
+            />
+          </label>
+
+          <div className="flex items-center justify-between gap-2 text-xs text-slate-400">
+            <span>Screen-Share Isolation Tip</span>
+            <span className="text-right text-[11px] text-slate-400">
+              Share single tab/window or use mobile PWA companion
+            </span>
+          </div>
+        </div>
+      )}
+
+      {pipNotice && (
+        <div className="border-b border-slate-800 bg-slate-900/70 px-4 py-2 text-xs text-slate-300">
+          {pipNotice}
+        </div>
+      )}
+
+      {/* Main Teleprompter Body: Question First, Then Professional Answer */}
+      <div className="p-4 sm:p-5">
+        {(() => {
+          const displayedQuestion = isGenerating
+            ? activeQuestion || answer?.question || null
+            : answer?.question || activeQuestion || null;
+
+          if (!displayedQuestion && !isGenerating) {
+            return (
+              <div className="py-6 text-center">
+                <p className="text-sm font-medium text-slate-200">
+                  {isListening
+                    ? 'Listening automatically for interviewer questions...'
+                    : 'Ready for live interviewer audio or manual question prompt'}
+                </p>
+                <p className="mt-1 text-xs text-slate-400">
+                  {isListening && liveTranscriptPreview.trim()
+                    ? `Hearing: "${liveTranscriptPreview.trim()}"`
+                    : 'Once a question is heard, it appears here first, followed automatically by your professional read-aloud answer.'}
+                </p>
+              </div>
+            );
+          }
+
+          return (
+            <div className="space-y-4">
+              {/* 1. Question Shown First */}
+              {displayedQuestion && (
+                <div className="flex flex-wrap items-start justify-between gap-3 rounded-lg border border-slate-800/90 bg-[#090C10] px-3.5 py-2.5">
+                  <div className="min-w-0 flex-1">
+                    <p className="text-[11px] font-medium uppercase tracking-wider text-sky-400">
+                      Question
+                    </p>
+                    <p className="mt-1 text-sm font-semibold leading-snug text-white">
+                      {displayedQuestion}
+                    </p>
+                  </div>
+
+                  {!isGenerating && answer && !answer.deepThinking && answer.source === 'live' && (
+                    <button
+                      type="button"
+                      onClick={() => onEscalateDeepThinking(answer.question)}
+                      className="inline-flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-lg border border-slate-700 bg-[#1A212D] px-3 py-1 text-xs font-medium text-sky-300 transition-colors hover:border-sky-500/40 hover:text-sky-200 whitespace-nowrap"
+                    >
+                      <Sparkles className="h-3.5 w-3.5" />
+                      Deep Thinking Upgrade
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {/* 2. Followed by the Professional Answer */}
+              {isGenerating && !streamingText.trim() && (
+                <div className="space-y-2.5 pt-1" aria-live="polite">
+                  <p className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
+                    Professional Answer
+                  </p>
+                  <div className="h-4 w-2/3 animate-pulse rounded bg-slate-800" />
+                  <div className="h-4 w-full animate-pulse rounded bg-slate-800" />
+                  <div className="h-4 w-5/6 animate-pulse rounded bg-slate-800" />
+                </div>
+              )}
+
+              {isGenerating && streamingText.trim() && (
+                <div className="space-y-2 pt-1" aria-live="polite">
+                  <p className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
+                    Professional Answer
+                  </p>
+                  <div
+                    style={{ fontSize: `${settings.fontSize}px` }}
+                    className="leading-relaxed text-[#F8FAFC] max-w-[72ch]"
+                  >
+                    {streamingText}
+                    <span className="ml-1 inline-block h-4 w-1.5 align-middle bg-sky-400 animate-pulse" />
+                  </div>
+                  <p className="text-[11px] text-slate-400">
+                    Loading key anchor cues and code/diagram details...
+                  </p>
+                </div>
+              )}
+
+              {!isGenerating && answer && (
+                <>
+                  <div className="space-y-2 pt-1">
+                    <p className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
+                      Professional Answer
+                    </p>
+                    <div
+                      style={{ fontSize: `${settings.fontSize}px` }}
+                      className="leading-relaxed text-[#F8FAFC] max-w-[72ch]"
+                    >
+                      {answer.spokenAnswer}
+                    </div>
+                  </div>
+
+                  {/* Anchor Cues */}
+                  {answer.keyBullets.length > 0 && (
+                    <div className="border-t border-slate-800/80 pt-3">
+                      <p className="mb-2 text-xs font-medium text-slate-400">Key Anchor Cues</p>
+                      <ul className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                        {answer.keyBullets.map((bullet, idx) => (
+                          <li
+                            key={idx}
+                            className="flex items-start gap-2 text-xs leading-relaxed text-slate-300"
+                          >
+                            <span className="mt-1.5 h-1 w-1 shrink-0 rounded-full bg-sky-400" />
+                            <span>{bullet}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  {/* Technical Code Snippet */}
+                  {answer.codeSnippet && (
+                    <div className="rounded-lg border border-slate-800 bg-[#090C10]">
+                      <div className="flex items-center justify-between border-b border-slate-800 px-3 py-2 text-xs text-slate-400">
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono text-slate-200">
+                            {answer.codeSnippet.language}
+                          </span>
+                          {answer.codeSnippet.complexity && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="font-mono text-[11px] text-sky-300">
+                                {answer.codeSnippet.complexity}
+                              </span>
+                            </>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleCopyCode(answer.codeSnippet!.code)}
+                          className="inline-flex min-h-[32px] items-center gap-1.5 rounded px-2 py-1 text-xs text-slate-300 hover:bg-slate-800 hover:text-white"
+                        >
+                          {copiedCode ? (
+                            <>
+                              <Check className="h-3.5 w-3.5 text-emerald-400" />
+                              Copied
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="h-3.5 w-3.5" />
+                              Copy
+                            </>
+                          )}
+                        </button>
+                      </div>
+                      <pre className="overflow-x-auto p-3 text-xs leading-relaxed text-slate-200 font-mono">
+                        <code>{answer.codeSnippet.code}</code>
+                      </pre>
+                    </div>
+                  )}
+
+                  {/* Behavioral STAR Breakdown */}
+                  {answer.starBreakdown && (
+                    <div className="grid grid-cols-1 gap-2.5 border-t border-slate-800/80 pt-3 sm:grid-cols-2">
+                      {(['situation', 'task', 'action', 'result'] as const).map((field) => (
+                        <div
+                          key={field}
+                          className="rounded-lg border border-slate-800/90 bg-[#090C10] p-3"
+                        >
+                          <p className="text-[11px] font-semibold capitalize text-sky-400">
+                            {field}
+                          </p>
+                          <p className="mt-1 text-xs leading-relaxed text-slate-300">
+                            {answer.starBreakdown![field]}
+                          </p>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* System Design Diagram */}
+                  {answer.architectureDiagram && (
+                    <ArchitectureDiagramView diagram={answer.architectureDiagram} />
+                  )}
+
+                  {/* Coaching Tips */}
+                  {answer.coachingTips.length > 0 && (
+                    <div className="flex flex-wrap gap-x-4 gap-y-1 border-t border-slate-800/80 pt-3 text-xs text-slate-400">
+                      {answer.coachingTips.map((tip, idx) => (
+                        <span key={idx}>Coach note: {tip}</span>
+                      ))}
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          );
+        })()}
+      </div>
+    </section>
+  );
+};

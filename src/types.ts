@@ -1,0 +1,110 @@
+export type InterviewMode = 'auto' | 'technical' | 'behavioral' | 'system_design';
+
+export type QuestionCategory = 'technical' | 'behavioral' | 'system_design';
+
+export interface ResumeProject {
+  name: string;
+  impact: string;
+  techStack: string[];
+}
+
+export interface ResumeProfile {
+  id: string;
+  fullName: string;
+  targetRole: string;
+  yearsExperience: string;
+  rawText: string;
+  summary: string;
+  coreSkills: string[];
+  projects: ResumeProject[];
+  updatedAt: number;
+}
+
+export interface DiagramNode {
+  id: string;
+  label: string;
+  tier: 'client' | 'edge' | 'service' | 'data' | 'async';
+  detail?: string;
+}
+
+export interface DiagramEdge {
+  from: string;
+  to: string;
+  label?: string;
+}
+
+export interface ArchitectureDiagram {
+  title: string;
+  nodes: DiagramNode[];
+  edges: DiagramEdge[];
+}
+
+export interface CodeSnippet {
+  language: string;
+  code: string;
+  complexity?: string;
+}
+
+export interface StarBreakdown {
+  situation: string;
+  task: string;
+  action: string;
+  result: string;
+}
+
+export interface CoachingAnswer {
+  id: string;
+  timestamp: number;
+  question: string;
+  category: QuestionCategory;
+  spokenAnswer: string;
+  keyBullets: string[];
+  codeSnippet?: CodeSnippet;
+  starBreakdown?: StarBreakdown;
+  architectureDiagram?: ArchitectureDiagram;
+  coachingTips: string[];
+  modelUsed: string;
+  deepThinking: boolean;
+  source: 'live' | 'offline';
+  firstTokenMs?: number;
+  totalMs?: number;
+}
+
+export interface TranscriptEntry {
+  id: string;
+  timestamp: number;
+  speaker: 'interviewer' | 'candidate';
+  text: string;
+  isFinal: boolean;
+}
+
+export interface ChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  timestamp: number;
+  modelUsed?: string;
+  deepThinking?: boolean;
+}
+
+export interface SavedSession {
+  id: string;
+  title: string;
+  company: string;
+  role: string;
+  createdAt: number;
+  updatedAt: number;
+  transcript: TranscriptEntry[];
+  answers: CoachingAnswer[];
+  notes: string;
+}
+
+export interface OverlaySettings {
+  stealthOverlayActive: boolean;
+  panicHidden: boolean;
+  opacity: number; // 0.35 to 0.96
+  fontSize: number; // 14 to 22
+  compactHeader: boolean;
+  autoDetectQuestions: boolean;
+  deepThinkingDefault: boolean;
+}

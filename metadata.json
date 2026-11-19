@@ -1,0 +1,6 @@
+{
+  "name": "Kestrel Interview Copilot",
+  "description": "Real-time AI interview companion with translucent teleprompter overlay, low-latency audio transcription, resume grounding, and offline local transcript vault.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
