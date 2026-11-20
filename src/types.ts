@@ -17,6 +17,9 @@ export interface ResumeProfile {
   summary: string;
   coreSkills: string[];
   projects: ResumeProject[];
+  githubUrl?: string;
+  portfolioUrl?: string;
+  sourceLinks?: string[];
   updatedAt: number;
 }
 

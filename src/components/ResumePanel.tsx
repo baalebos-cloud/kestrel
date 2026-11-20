@@ -1,7 +1,12 @@
 import React, { useRef, useState } from 'react';
-import { FileText, Plus, Trash2, Upload, Wand2 } from 'lucide-react';
+import { CheckCircle2, FileText, Globe, Link2, Loader2, Plus, Trash2, Upload, Wand2 } from 'lucide-react';
 import type { ResumeProfile, ResumeProject } from '../types';
 import { SAMPLE_RESUME_PROFILE } from '../utils/localDb';
+import {
+  mergeProfileWithImportedLinks,
+  type ImportedLinkData,
+  type ImportedSourceStatus,
+} from '../utils/linkImporter';
 
 interface ResumePanelProps {
   profile: ResumeProfile | null;
@@ -21,7 +26,16 @@ export const ResumePanel: React.FC<ResumePanelProps> = ({
   const [summary, setSummary] = useState(profile?.summary || '');
   const [skillsInput, setSkillsInput] = useState(profile?.coreSkills?.join(', ') || '');
   const [projects, setProjects] = useState<ResumeProject[]>(profile?.projects || []);
+  const [githubUrl, setGithubUrl] = useState(profile?.githubUrl || '');
+  const [portfolioUrl, setPortfolioUrl] = useState(profile?.portfolioUrl || '');
+  const [extraLinks, setExtraLinks] = useState(
+    (profile?.sourceLinks || [])
+      .filter((u) => u !== profile?.githubUrl && u !== profile?.portfolioUrl)
+      .join(', ')
+  );
   const [isParsing, setIsParsing] = useState(false);
+  const [isImportingLinks, setIsImportingLinks] = useState(false);
+  const [importedSources, setImportedSources] = useState<ImportedSourceStatus[]>([]);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
@@ -35,6 +49,8 @@ export const ResumePanel: React.FC<ResumePanelProps> = ({
     setSummary(p.summary);
     setSkillsInput(p.coreSkills.join(', '));
     setProjects(p.projects);
+    if (p.githubUrl !== undefined) setGithubUrl(p.githubUrl || '');
+    if (p.portfolioUrl !== undefined) setPortfolioUrl(p.portfolioUrl || '');
   };
 
   const formatJsonResumeToText = (obj: Record<string, unknown>): string => {
@@ -98,6 +114,9 @@ export const ResumePanel: React.FC<ResumePanelProps> = ({
         summary: p.summary || summary,
         coreSkills: Array.isArray(p.coreSkills) ? p.coreSkills : [],
         projects: Array.isArray(p.projects) ? p.projects : [],
+        githubUrl: githubUrl.trim() || profile?.githubUrl,
+        portfolioUrl: portfolioUrl.trim() || profile?.portfolioUrl,
+        sourceLinks: profile?.sourceLinks,
         updatedAt: Date.now(),
       };
       applyProfileToForm(next);
@@ -107,6 +126,92 @@ export const ResumePanel: React.FC<ResumePanelProps> = ({
       setErrorMessage(err instanceof Error ? err.message : 'Unable to parse resume.');
     } finally {
       setIsParsing(false);
+    }
+  };
+
+  const handleImportFromLinks = async () => {
+    setErrorMessage(null);
+    setStatusMessage(null);
+
+    if (!githubUrl.trim() && !portfolioUrl.trim() && !extraLinks.trim()) {
+      setErrorMessage('Enter your GitHub URL or portfolio URL first.');
+      return;
+    }
+    if (!isOnline) {
+      setErrorMessage('Importing from external links requires an internet connection.');
+      return;
+    }
+
+    setIsImportingLinks(true);
+    setImportedSources([]);
+    try {
+      const res = await fetch('/api/resume/import-links', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          githubUrl: githubUrl.trim(),
+          portfolioUrl: portfolioUrl.trim(),
+          extraLinks: extraLinks.trim(),
+          targetRole: targetRole.trim(),
+        }),
+      });
+      const data = (await res.json()) as {
+        error?: string;
+        imported?: ImportedLinkData;
+        resolvedUrls?: {
+          githubUrl?: string;
+          portfolioUrl?: string;
+          sourceLinks?: string[];
+        };
+        sources?: ImportedSourceStatus[];
+      };
+
+      if (!res.ok || !data.imported) {
+        if (Array.isArray(data.sources)) {
+          setImportedSources(data.sources);
+        }
+        throw new Error(data.error || 'Could not import context from those links.');
+      }
+
+      const currentSnapshot: ResumeProfile | null =
+        rawText.trim() || summary.trim() || fullName.trim() || projects.length > 0
+          ? {
+              id: profile?.id || `resume-${Date.now()}`,
+              fullName: fullName.trim() || profile?.fullName || 'Candidate',
+              targetRole: targetRole.trim() || profile?.targetRole || 'Software Engineer',
+              yearsExperience: yearsExperience.trim() || profile?.yearsExperience || '',
+              rawText,
+              summary,
+              coreSkills: skillsInput
+                .split(',')
+                .map((s) => s.trim())
+                .filter(Boolean),
+              projects: projects.filter((p) => p.name.trim()),
+              githubUrl: githubUrl.trim() || profile?.githubUrl,
+              portfolioUrl: portfolioUrl.trim() || profile?.portfolioUrl,
+              sourceLinks: profile?.sourceLinks,
+              updatedAt: Date.now(),
+            }
+          : profile;
+
+      const merged = mergeProfileWithImportedLinks(currentSnapshot, data.imported, {
+        githubUrl: data.resolvedUrls?.githubUrl || githubUrl.trim() || undefined,
+        portfolioUrl: data.resolvedUrls?.portfolioUrl || portfolioUrl.trim() || undefined,
+        sourceLinks: data.resolvedUrls?.sourceLinks,
+      });
+
+      applyProfileToForm(merged);
+      onSaveProfile(merged);
+      if (Array.isArray(data.sources)) {
+        setImportedSources(data.sources);
+      }
+      setStatusMessage(
+        `Imported ${merged.projects.length} projects & ${merged.coreSkills.length} skills from your links, saved locally.`
+      );
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Unable to import from links.');
+    } finally {
+      setIsImportingLinks(false);
     }
   };
 
@@ -213,6 +318,9 @@ export const ResumePanel: React.FC<ResumePanelProps> = ({
         .map((s) => s.trim())
         .filter(Boolean),
       projects: projects.filter((p) => p.name.trim()),
+      githubUrl: githubUrl.trim() || undefined,
+      portfolioUrl: portfolioUrl.trim() || undefined,
+      sourceLinks: profile?.sourceLinks,
       updatedAt: Date.now(),
     };
     onSaveProfile(next);
@@ -223,6 +331,7 @@ export const ResumePanel: React.FC<ResumePanelProps> = ({
     const sample = { ...SAMPLE_RESUME_PROFILE, updatedAt: Date.now() };
     applyProfileToForm(sample);
     onSaveProfile(sample);
+    setImportedSources([]);
     setErrorMessage(null);
     setStatusMessage('Loaded sample Senior Full-Stack profile locally.');
   };
@@ -263,6 +372,10 @@ export const ResumePanel: React.FC<ResumePanelProps> = ({
                 setSummary('');
                 setSkillsInput('');
                 setProjects([]);
+                setGithubUrl('');
+                setPortfolioUrl('');
+                setExtraLinks('');
+                setImportedSources([]);
                 setStatusMessage('Cleared local resume profile.');
               }}
               className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-800 px-3 py-2 text-xs font-medium text-slate-400 hover:border-rose-500/40 hover:text-rose-300"
@@ -291,6 +404,112 @@ export const ResumePanel: React.FC<ResumePanelProps> = ({
           {statusMessage}
         </div>
       )}
+
+      {/* GitHub & Portfolio Link Importer */}
+      <section
+        aria-label="Import context from GitHub and portfolio links"
+        className="rounded-xl border border-slate-800 bg-[#11161E] p-4"
+      >
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h3 className="flex items-center gap-2 font-display text-sm font-semibold text-white">
+              <Globe className="h-4 w-4 text-sky-400" />
+              Import from GitHub & Portfolio Links
+            </h3>
+            <p className="mt-1 text-xs text-slate-400">
+              Pre-load your repositories, READMEs, and portfolio projects into local context so
+              live interview answers cite them with zero fetch delay.
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={isImportingLinks}
+            onClick={handleImportFromLinks}
+            className="inline-flex min-h-[40px] items-center gap-2 whitespace-nowrap rounded-lg bg-sky-500 px-4 py-2 text-xs font-semibold text-slate-950 transition-colors hover:bg-sky-400 disabled:opacity-50"
+          >
+            {isImportingLinks ? (
+              <>
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                Importing Links...
+              </>
+            ) : (
+              <>
+                <Link2 className="h-3.5 w-3.5" />
+                Import from Links
+              </>
+            )}
+          </button>
+        </div>
+
+        <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-3">
+          <div>
+            <label htmlFor="github-url" className="block text-xs font-medium text-slate-300">
+              GitHub Profile or Repo URL
+            </label>
+            <input
+              id="github-url"
+              type="url"
+              value={githubUrl}
+              onChange={(e) => setGithubUrl(e.target.value)}
+              placeholder="https://github.com/username"
+              className="mt-1.5 w-full min-h-[40px] rounded-lg border border-slate-800 bg-[#090C10] px-3 text-xs text-white placeholder:text-slate-500 focus:border-sky-500/60 focus:outline-none"
+            />
+          </div>
+
+          <div>
+            <label htmlFor="portfolio-url" className="block text-xs font-medium text-slate-300">
+              Portfolio / Personal Site URL
+            </label>
+            <input
+              id="portfolio-url"
+              type="url"
+              value={portfolioUrl}
+              onChange={(e) => setPortfolioUrl(e.target.value)}
+              placeholder="https://portfolio.yourdomain.com"
+              className="mt-1.5 w-full min-h-[40px] rounded-lg border border-slate-800 bg-[#090C10] px-3 text-xs text-white placeholder:text-slate-500 focus:border-sky-500/60 focus:outline-none"
+            />
+          </div>
+
+          <div>
+            <label htmlFor="extra-links" className="block text-xs font-medium text-slate-300">
+              Additional Project Links (optional)
+            </label>
+            <input
+              id="extra-links"
+              type="text"
+              value={extraLinks}
+              onChange={(e) => setExtraLinks(e.target.value)}
+              placeholder="https://project-a.dev, https://github.com/user/repo"
+              className="mt-1.5 w-full min-h-[40px] rounded-lg border border-slate-800 bg-[#090C10] px-3 text-xs text-white placeholder:text-slate-500 focus:border-sky-500/60 focus:outline-none"
+            />
+          </div>
+        </div>
+
+        {importedSources.length > 0 && (
+          <div className="mt-3 space-y-1.5 border-t border-slate-800/80 pt-3">
+            {importedSources.map((src) => (
+              <div
+                key={src.url}
+                className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-300"
+              >
+                <span className="inline-flex items-center gap-1.5 truncate font-mono text-[11px] text-slate-200">
+                  <CheckCircle2
+                    className={`h-3.5 w-3.5 shrink-0 ${
+                      src.status === 'failed'
+                        ? 'text-rose-400'
+                        : src.status === 'partial'
+                        ? 'text-amber-400'
+                        : 'text-emerald-400'
+                    }`}
+                  />
+                  {src.url}
+                </span>
+                <span className="text-[11px] text-slate-400">{src.detail}</span>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
 
       <form onSubmit={handleSaveManual} className="grid grid-cols-1 gap-6 lg:grid-cols-12">
         {/* Left Column: Upload & Raw Resume */}
@@ -468,3 +687,4 @@ export const ResumePanel: React.FC<ResumePanelProps> = ({
     </div>
   );
 };
+

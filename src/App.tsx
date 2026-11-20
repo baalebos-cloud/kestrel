@@ -941,6 +941,19 @@ export default function App() {
                         Skills: {resume.coreSkills.slice(0, 6).join(' · ')}
                       </p>
                     )}
+                    {(resume.projects.length > 0 || resume.githubUrl || resume.portfolioUrl) && (
+                      <p className="text-[11px] text-sky-400/90">
+                        {[
+                          resume.projects.length > 0
+                            ? `${resume.projects.length} projects indexed`
+                            : '',
+                          resume.githubUrl ? 'GitHub linked' : '',
+                          resume.portfolioUrl ? 'Portfolio linked' : '',
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')}
+                      </p>
+                    )}
                   </div>
                 ) : (
                   <p className="mt-2 text-xs leading-relaxed text-slate-400">
