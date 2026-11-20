@@ -40,7 +40,11 @@ import {
   saveResumeProfile,
   saveSessions,
 } from './utils/localDb';
-import { detectCompletedQuestion, normalizeCoachingAnswer } from './utils/questionDetector';
+import {
+  detectCompletedQuestion,
+  normalizeCoachingAnswer,
+  similarityRatio,
+} from './utils/questionDetector';
 import { buildOfflineCoachingAnswer } from './utils/offlineVault';
 import { getQuickPromptsForEngagement } from './utils/consultingPrep';
 import { computeResumeJobOverlap } from './utils/jobDescription';
@@ -96,6 +100,10 @@ export default function App() {
   const lastProcessedTextRef = useRef<string>('');
   const isDetectingQuestionRef = useRef(false);
   const answeredQuestionsRef = useRef<string[]>([]);
+  const isGeneratingRef = useRef(false);
+  isGeneratingRef.current = isGenerating;
+  const activeQuestionRef = useRef<string | null>(null);
+  activeQuestionRef.current = activeQuestion;
   const transcriptRef = useRef<TranscriptEntry[]>([]);
   transcriptRef.current = transcript;
 
@@ -278,7 +286,13 @@ export default function App() {
             if (dataLines.length === 0) continue;
             const payload = JSON.parse(dataLines.join('\n')) as Record<string, unknown>;
 
-            if (eventName === 'chunk') {
+            if (eventName === 'ping') {
+              const elapsed = performance.now() - startedAt;
+              const maxWaitMs = useDeep ? 55000 : 42000;
+              if (elapsed < maxWaitMs) {
+                resetWatchdog(Math.min(15000, maxWaitMs - elapsed));
+              }
+            } else if (eventName === 'chunk') {
               resetWatchdog(18000);
               const textPart = String(payload.text || '');
               if (textPart) {
@@ -395,7 +409,7 @@ export default function App() {
             const directRes = await fetch('/api/interview/answer', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              signal: AbortSignal.timeout(useDeep ? 28000 : 14000),
+              signal: AbortSignal.timeout(useDeep ? 30000 : 22000),
               body: JSON.stringify({
                 question: cleanQ,
                 mode,
@@ -509,6 +523,13 @@ export default function App() {
       );
 
       if (localCandidate) {
+        if (
+          isGeneratingRef.current &&
+          activeQuestionRef.current &&
+          similarityRatio(activeQuestionRef.current, localCandidate) >= 0.65
+        ) {
+          return;
+        }
         await requestAnswerForQuestion(localCandidate);
         return;
       }
@@ -533,6 +554,13 @@ export default function App() {
               question?: string;
             };
             if (data.hasNewQuestion && data.question) {
+              if (
+                isGeneratingRef.current &&
+                activeQuestionRef.current &&
+                similarityRatio(activeQuestionRef.current, data.question) >= 0.65
+              ) {
+                return;
+              }
               await requestAnswerForQuestion(data.question);
             }
           }

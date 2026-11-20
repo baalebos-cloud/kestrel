@@ -10,7 +10,8 @@ export function isTransientModelError(err: unknown): boolean {
     raw.includes('ETIMEDOUT') ||
     raw.includes('TIMED_OUT') ||
     raw.includes('DEADLINE_EXCEEDED') ||
-    raw.includes('ECONNABORTED')
+    raw.includes('ECONNABORTED') ||
+    raw.includes('Empty response stream')
   );
 }
 
@@ -43,10 +44,14 @@ export async function raceWithTimeout<T>(
 }
 
 export interface FailoverOptions {
-  /** Maximum milliseconds to wait for each model attempt before failing over. */
+  /** Maximum milliseconds to wait for primary model attempt before failing over. */
   attemptTimeoutMs?: number;
-  /** Delay before retrying primary when primary === fallback. Default 150ms. */
+  /** Maximum milliseconds to wait for fallback model attempt. Defaults to max(attemptTimeoutMs, 10000). */
+  fallbackTimeoutMs?: number;
+  /** Delay before retrying on 503/429. Default 150ms. */
   retryDelayMs?: number;
+  /** Optional status callback invoked when switching to fallback. */
+  onFailover?: (fromModel: string, toModel: string, reason: string) => void;
 }
 
 export async function withModelFailover<T>(
@@ -55,7 +60,12 @@ export async function withModelFailover<T>(
   run: (modelToUse: string) => Promise<T>,
   options: FailoverOptions = {}
 ): Promise<{ result: T; modelUsed: string }> {
-  const { attemptTimeoutMs = 0, retryDelayMs = 150 } = options;
+  const {
+    attemptTimeoutMs = 0,
+    fallbackTimeoutMs,
+    retryDelayMs = 150,
+    onFailover,
+  } = options;
 
   const invoke = (model: string, timeoutMs: number) =>
     timeoutMs > 0
@@ -70,17 +80,33 @@ export async function withModelFailover<T>(
       throw err;
     }
 
-    // If a distinct fallback exists, switch immediately on timeout or after brief jitter on 503/429
-    if (fallbackModel && fallbackModel !== primaryModel) {
+    const reason = err instanceof Error ? err.message : String(err);
+    const hasDistinctFallback = Boolean(fallbackModel && fallbackModel !== primaryModel);
+
+    if (hasDistinctFallback) {
+      onFailover?.(primaryModel, fallbackModel, reason);
       if (!isTimeoutModelError(err) && retryDelayMs > 0) {
         await new Promise((r) => setTimeout(r, retryDelayMs));
       }
-      const fallbackTimeoutMs = attemptTimeoutMs > 0 ? Math.max(attemptTimeoutMs, 18000) : 0;
-      const result = await invoke(fallbackModel, fallbackTimeoutMs);
-      return { result, modelUsed: fallbackModel };
+      const fbTimeout =
+        fallbackTimeoutMs ?? (attemptTimeoutMs > 0 ? Math.max(attemptTimeoutMs, 10000) : 0);
+      try {
+        const result = await invoke(fallbackModel, fbTimeout);
+        return { result, modelUsed: fallbackModel };
+      } catch (fbErr) {
+        // If fallback also failed transiently, give primary one last fast shot
+        if (!isTransientModelError(fbErr)) {
+          throw fbErr;
+        }
+        if (retryDelayMs > 0) {
+          await new Promise((r) => setTimeout(r, retryDelayMs));
+        }
+        onFailover?.(fallbackModel, primaryModel, fbErr instanceof Error ? fbErr.message : String(fbErr));
+        const result = await invoke(primaryModel, attemptTimeoutMs);
+        return { result, modelUsed: primaryModel };
+      }
     }
 
-    // Same primary & fallback: perform one jittered retry
     if (retryDelayMs > 0) {
       await new Promise((r) => setTimeout(r, retryDelayMs));
     }

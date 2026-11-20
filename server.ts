@@ -1317,7 +1317,10 @@ ${categoryInstructions}`;
               responseMimeType: 'application/json',
             },
           }),
-        { attemptTimeoutMs: deepThinking ? 26000 : 12000 }
+        {
+          attemptTimeoutMs: deepThinking ? 12000 : 8000,
+          fallbackTimeoutMs: 12000,
+        }
       );
 
       const payload = safeParseJsonServer<Record<string, unknown>>(response.text, {
@@ -1366,11 +1369,9 @@ ${categoryInstructions}`;
       return;
     }
 
-    res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Cache-Control', 'no-cache');
-    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('X-Accel-Buffering', 'no');
-    res.setHeader('Content-Encoding', 'identity');
     res.flushHeaders?.();
 
     let clientClosed = false;
@@ -1380,22 +1381,20 @@ ${categoryInstructions}`;
       }
     });
 
-    // Immediate SSE comment flush + keepalive ping prevents reverse-proxy buffering or idle timeouts
-    if (!res.writableEnded) {
-      res.write(': connected\n\n');
-    }
+    const sendEvent = (event: string, data: unknown) => {
+      if (clientClosed || res.writableEnded) return;
+      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    };
+
+    // Real SSE ping events flush through HTTP/2 proxies and keep the client watchdog alive during failover
+    sendEvent('ping', { stage: 'connecting' });
     const pingTimer = setInterval(() => {
       if (clientClosed || res.writableEnded) {
         clearInterval(pingTimer);
         return;
       }
-      res.write(': ping\n\n');
-    }, 4000);
-
-    const sendEvent = (event: string, data: unknown) => {
-      if (clientClosed || res.writableEnded) return;
-      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
-    };
+      sendEvent('ping', { stage: 'waiting' });
+    }, 2500);
 
     try {
       const ai = getAiClient();
@@ -1461,7 +1460,7 @@ ${
         .filter(Boolean)
         .join(' | ');
 
-      // Open stream AND pull first chunk inside bounded failover timeout so stalled primary fails over in ~9s instead of hanging 45s+
+      // Open stream AND consume until first non-empty text token inside bounded timeout so empty/stalled streams fail over rapidly
       const streamSession = await withModelFailover(
         primaryModel,
         fallbackModel,
@@ -1484,19 +1483,40 @@ ${
             },
           });
           const iter = stream[Symbol.asyncIterator]();
-          const first = await iter.next();
-          return { iter, first };
+          let firstNonEmpty = '';
+          while (true) {
+            const step = await iter.next();
+            if (step.done) break;
+            const txt = step.value?.text || '';
+            if (txt) {
+              firstNonEmpty = txt;
+              break;
+            }
+          }
+          if (!firstNonEmpty) {
+            throw new Error(`Empty response stream from ${modelToUse}`);
+          }
+          return { iter, firstNonEmpty };
         },
-        { attemptTimeoutMs: deepThinking ? 20000 : 9000 }
+        {
+          attemptTimeoutMs: deepThinking ? 11000 : 6500,
+          fallbackTimeoutMs: 10000,
+          onFailover: (_from, to) => {
+            sendEvent('ping', { stage: `switching_${to}` });
+          },
+        }
       );
 
-      clearInterval(pingTimer);
       if (clientClosed) {
         if (!res.writableEnded) res.end();
         return;
       }
 
-      // Launch background metadata cues AFTER stream opens to prevent t=0 concurrent API throttling/stalls
+      // Emit first token immediately before starting background cues
+      let fullSpoken = streamSession.result.firstNonEmpty;
+      sendEvent('chunk', { text: fullSpoken });
+
+      // Launch background metadata cues AFTER chunk #1 is delivered to eliminate t=0 API contention
       const metaPromise = withModelFailover(
         'gemini-3.1-flash-lite',
         'gemini-4-hydrogen',
@@ -1519,17 +1539,8 @@ ${
               responseMimeType: 'application/json',
             },
           }),
-        { attemptTimeoutMs: 7000 }
+        { attemptTimeoutMs: 6500, fallbackTimeoutMs: 8000 }
       ).catch(() => null);
-
-      let fullSpoken = '';
-      if (!streamSession.result.first.done) {
-        const firstText = streamSession.result.first.value?.text || '';
-        if (firstText) {
-          fullSpoken += firstText;
-          sendEvent('chunk', { text: firstText });
-        }
-      }
 
       for await (const chunk of {
         [Symbol.asyncIterator]: () => streamSession.result.iter,
@@ -1577,10 +1588,11 @@ ${
       });
       if (!res.writableEnded) res.end();
     } catch (err) {
-      clearInterval(pingTimer);
       const { message } = formatGeminiError(err);
       sendEvent('error', { error: message });
       if (!res.writableEnded) res.end();
+    } finally {
+      clearInterval(pingTimer);
     }
   });
 

@@ -55,4 +55,25 @@ describe('modelFailover', () => {
       /ETIMEDOUT/
     );
   });
+
+  it('recovers if fallback also fails transiently and primary succeeds on final attempt', async () => {
+    let primaryAttempts = 0;
+    const { result, modelUsed } = await withModelFailover(
+      'gemini-3.1-flash-lite',
+      'gemini-4-hydrogen',
+      async (model) => {
+        if (model === 'gemini-3.1-flash-lite') {
+          primaryAttempts += 1;
+          if (primaryAttempts === 1) throw new Error('503 UNAVAILABLE');
+          return 'recovered-primary';
+        }
+        throw new Error('503 high demand');
+      },
+      { attemptTimeoutMs: 200, fallbackTimeoutMs: 200, retryDelayMs: 5 }
+    );
+
+    assert.equal(modelUsed, 'gemini-3.1-flash-lite');
+    assert.equal(result, 'recovered-primary');
+    assert.equal(primaryAttempts, 2);
+  });
 });
