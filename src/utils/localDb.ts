@@ -1,6 +1,7 @@
 import type {
   ChatMessage,
   ConsultingBrief,
+  JobDescriptionProfile,
   OverlaySettings,
   ResumeProfile,
   SavedSession,
@@ -12,6 +13,7 @@ const STORE_KV = 'kv_store';
 
 const KEYS = {
   RESUME: 'resume_profile',
+  JOB_DESCRIPTION: 'job_description',
   CONSULTING_BRIEF: 'consulting_brief',
   SESSIONS: 'saved_sessions',
   CHAT: 'coach_chat_history',
@@ -27,6 +29,8 @@ export const DEFAULT_OVERLAY_SETTINGS: OverlaySettings = {
   autoDetectQuestions: true,
   deepThinkingDefault: false,
   engagementType: 'interview',
+  toggleShortcut: 'Alt+H',
+  cloakWorkspaceOnHide: true,
 };
 
 export const SAMPLE_RESUME_PROFILE: ResumeProfile = {
@@ -187,6 +191,14 @@ export async function loadConsultingBrief(): Promise<ConsultingBrief | null> {
 
 export async function saveConsultingBrief(brief: ConsultingBrief | null): Promise<void> {
   await kvSet(KEYS.CONSULTING_BRIEF, brief);
+}
+
+export async function loadJobDescription(): Promise<JobDescriptionProfile | null> {
+  return kvGet<JobDescriptionProfile>(KEYS.JOB_DESCRIPTION);
+}
+
+export async function saveJobDescription(jd: JobDescriptionProfile | null): Promise<void> {
+  await kvSet(KEYS.JOB_DESCRIPTION, jd);
 }
 
 export async function loadSavedSessions(): Promise<SavedSession[]> {

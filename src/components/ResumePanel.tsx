@@ -10,21 +10,31 @@ import {
   Loader2,
   Plus,
   Sparkles,
+  Target,
   Trash2,
   Upload,
   Wand2,
 } from 'lucide-react';
-import type { ConsultingBrief, EngagementType, ResumeProfile, ResumeProject } from '../types';
+import type {
+  ConsultingBrief,
+  EngagementType,
+  JobDescriptionProfile,
+  ResumeProfile,
+  ResumeProject,
+} from '../types';
 import { SAMPLE_RESUME_PROFILE } from '../utils/localDb';
 import {
   mergeProfileWithImportedLinks,
   type ImportedLinkData,
   type ImportedSourceStatus,
 } from '../utils/linkImporter';
+import { computeResumeJobOverlap } from '../utils/jobDescription';
 
 interface ResumePanelProps {
   profile: ResumeProfile | null;
   onSaveProfile: (profile: ResumeProfile | null) => void;
+  jobDescription: JobDescriptionProfile | null;
+  onSaveJobDescription: (jd: JobDescriptionProfile | null) => void;
   consultingBrief: ConsultingBrief | null;
   onSaveConsultingBrief: (brief: ConsultingBrief | null) => void;
   engagementType: EngagementType;
@@ -35,6 +45,8 @@ interface ResumePanelProps {
 export const ResumePanel: React.FC<ResumePanelProps> = ({
   profile,
   onSaveProfile,
+  jobDescription,
+  onSaveJobDescription,
   consultingBrief,
   onSaveConsultingBrief,
   engagementType,
@@ -69,6 +81,20 @@ export const ResumePanel: React.FC<ResumePanelProps> = ({
   const [replyDraft, setReplyDraft] = useState(consultingBrief?.replyDraft || '');
   const [isGeneratingPrep, setIsGeneratingPrep] = useState(false);
   const [copiedReply, setCopiedReply] = useState(false);
+
+  const [jdTitle, setJdTitle] = useState(jobDescription?.jobTitle || '');
+  const [jdCompany, setJdCompany] = useState(jobDescription?.companyName || '');
+  const [jdUrl, setJdUrl] = useState(jobDescription?.sourceUrl || '');
+  const [jdRawText, setJdRawText] = useState(jobDescription?.rawText || '');
+  const [jdMustHaveSkills, setJdMustHaveSkills] = useState<string[]>(
+    jobDescription?.mustHaveSkills || []
+  );
+  const [jdResponsibilities, setJdResponsibilities] = useState<string[]>(
+    jobDescription?.keyResponsibilities || []
+  );
+  const [jdFocusSummary, setJdFocusSummary] = useState(jobDescription?.focusSummary || '');
+  const [isParsingJd, setIsParsingJd] = useState(false);
+
   const [isParsing, setIsParsing] = useState(false);
   const [isImportingLinks, setIsImportingLinks] = useState(false);
   const [importedSources, setImportedSources] = useState<ImportedSourceStatus[]>([]);
@@ -76,6 +102,7 @@ export const ResumePanel: React.FC<ResumePanelProps> = ({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const jdFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const applyProfileToForm = (p: ResumeProfile) => {
     setFullName(p.fullName);
@@ -376,6 +403,176 @@ export const ResumePanel: React.FC<ResumePanelProps> = ({
     }
   };
 
+  const extractJobDescriptionFromPayload = async (payload: {
+    rawText?: string;
+    fileBase64?: string;
+    mimeType?: string;
+    jobUrl?: string;
+  }) => {
+    setIsParsingJd(true);
+    try {
+      const res = await fetch('/api/job/parse', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...payload,
+          jobTitle: jdTitle.trim(),
+          companyName: jdCompany.trim(),
+          resume: profile,
+        }),
+      });
+      const data = (await res.json()) as {
+        error?: string;
+        jobDescription?: {
+          jobTitle: string;
+          companyName: string;
+          sourceUrl?: string;
+          rawText: string;
+          mustHaveSkills: string[];
+          keyResponsibilities: string[];
+          focusSummary: string;
+        };
+      };
+      if (!res.ok || !data.jobDescription) {
+        throw new Error(data.error || 'Job description extraction failed.');
+      }
+      const nextJd: JobDescriptionProfile = {
+        id: jobDescription?.id || `jd-${Date.now()}`,
+        jobTitle: data.jobDescription.jobTitle,
+        companyName: data.jobDescription.companyName,
+        sourceUrl: data.jobDescription.sourceUrl || jdUrl.trim() || undefined,
+        rawText: data.jobDescription.rawText,
+        mustHaveSkills: data.jobDescription.mustHaveSkills,
+        keyResponsibilities: data.jobDescription.keyResponsibilities,
+        focusSummary: data.jobDescription.focusSummary,
+        updatedAt: Date.now(),
+      };
+      setJdTitle(nextJd.jobTitle);
+      setJdCompany(nextJd.companyName);
+      if (nextJd.sourceUrl) setJdUrl(nextJd.sourceUrl);
+      setJdRawText(nextJd.rawText);
+      setJdMustHaveSkills(nextJd.mustHaveSkills);
+      setJdResponsibilities(nextJd.keyResponsibilities);
+      setJdFocusSummary(nextJd.focusSummary);
+
+      onSaveJobDescription(nextJd);
+      if (engagementType !== 'interview') {
+        onChangeEngagementType('interview');
+      }
+      setStatusMessage(
+        `Analyzed job description for ${nextJd.jobTitle}${
+          nextJd.companyName ? ` @ ${nextJd.companyName}` : ''
+        } — live interview answers are now tailored to this role.`
+      );
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : 'Unable to parse job description.'
+      );
+    } finally {
+      setIsParsingJd(false);
+    }
+  };
+
+  const handleAnalyzeJobDescription = async () => {
+    setErrorMessage(null);
+    setStatusMessage(null);
+    if (!jdRawText.trim() && !jdUrl.trim()) {
+      setErrorMessage('Paste a job description, upload a JD file, or enter a job posting URL.');
+      return;
+    }
+    if (!isOnline) {
+      const offlineJd: JobDescriptionProfile = {
+        id: jobDescription?.id || `jd-${Date.now()}`,
+        jobTitle: jdTitle.trim() || 'Target Engineering Role',
+        companyName: jdCompany.trim(),
+        sourceUrl: jdUrl.trim() || undefined,
+        rawText: jdRawText.trim(),
+        mustHaveSkills: jdMustHaveSkills,
+        keyResponsibilities: jdResponsibilities,
+        focusSummary: jdFocusSummary.trim(),
+        updatedAt: Date.now(),
+      };
+      onSaveJobDescription(offlineJd);
+      setStatusMessage('Saved job description locally.');
+      return;
+    }
+    await extractJobDescriptionFromPayload({
+      rawText: jdRawText.trim() || undefined,
+      jobUrl: jdUrl.trim() || undefined,
+    });
+  };
+
+  const handleJdFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setErrorMessage(null);
+    setStatusMessage(null);
+
+    try {
+      const lowerName = file.name.toLowerCase();
+      if (lowerName.endsWith('.pdf') || file.type === 'application/pdf') {
+        if (!isOnline) {
+          setErrorMessage(
+            'PDF job description extraction requires an internet connection. Paste text when offline.'
+          );
+          return;
+        }
+        const buf = await file.arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        let binary = '';
+        for (let i = 0; i < bytes.byteLength; i++) {
+          binary += String.fromCharCode(bytes[i]);
+        }
+        await extractJobDescriptionFromPayload({
+          fileBase64: btoa(binary),
+          mimeType: 'application/pdf',
+        });
+        return;
+      }
+
+      const text = (await file.text()).trim().slice(0, 12000);
+      if (!text || text.length < 20) {
+        setErrorMessage('Could not read text from this JD file. Paste the requirements below.');
+        return;
+      }
+      setJdRawText(text);
+      if (isOnline) {
+        await extractJobDescriptionFromPayload({ rawText: text });
+      } else {
+        setStatusMessage(`Loaded JD file "${file.name}" locally. Review fields and save.`);
+      }
+    } catch {
+      setErrorMessage('Failed to read job description file. Paste text below instead.');
+    } finally {
+      if (jdFileInputRef.current) jdFileInputRef.current.value = '';
+    }
+  };
+
+  const handleSaveJdManual = () => {
+    setErrorMessage(null);
+    setStatusMessage(null);
+    if (!jdRawText.trim() && !jdTitle.trim()) {
+      setErrorMessage('Enter a target role title or paste a job description before saving.');
+      return;
+    }
+    const nextJd: JobDescriptionProfile = {
+      id: jobDescription?.id || `jd-${Date.now()}`,
+      jobTitle: jdTitle.trim() || 'Target Engineering Role',
+      companyName: jdCompany.trim(),
+      sourceUrl: jdUrl.trim() || undefined,
+      rawText: jdRawText.trim(),
+      mustHaveSkills: jdMustHaveSkills,
+      keyResponsibilities: jdResponsibilities,
+      focusSummary: jdFocusSummary.trim(),
+      updatedAt: Date.now(),
+    };
+    onSaveJobDescription(nextJd);
+    if (engagementType !== 'interview') {
+      onChangeEngagementType('interview');
+    }
+    setStatusMessage('Job description saved locally — live answers will tailor to this role.');
+  };
+
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -501,16 +698,247 @@ export const ResumePanel: React.FC<ResumePanelProps> = ({
     setProjects((prev) => [...prev, { name: '', impact: '', techStack: [] }]);
   };
 
+  const currentProfileSnapshot: Partial<ResumeProfile> | null =
+    fullName || targetRole || summary || skillsInput || rawText || projects.length
+      ? {
+          coreSkills: skillsInput
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean),
+          summary,
+          rawText,
+          projects,
+        }
+      : profile;
+
+  const jdOverlap = computeResumeJobOverlap(currentProfileSnapshot, {
+    mustHaveSkills: jdMustHaveSkills,
+  });
+
+  const jobDescriptionSection = (
+    <section
+      aria-label="Target Job Description Upload and Role Tailoring"
+      className="rounded-xl border border-slate-800 bg-[#11161E] p-4 space-y-4"
+    >
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h3 className="flex items-center gap-2 font-display text-sm font-semibold text-white">
+            <Target className="h-4 w-4 text-sky-400" />
+            Target Job Description
+          </h3>
+          <p className="mt-1 text-xs text-slate-400">
+            Upload a JD file (.pdf, .txt, .md), paste requirements, or import a public job link so
+            live interview answers, STAR stories, and Coaching Chat tailor directly to this role.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            ref={jdFileInputRef}
+            id="jd-file-input"
+            type="file"
+            accept=".txt,.md,.json,.pdf"
+            onChange={handleJdFileUpload}
+            className="hidden"
+          />
+          <button
+            type="button"
+            onClick={() => jdFileInputRef.current?.click()}
+            className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-slate-700 bg-[#090C10] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-slate-600"
+          >
+            <Upload className="h-3.5 w-3.5 text-sky-400" />
+            Upload JD File
+          </button>
+          <button
+            type="button"
+            disabled={isParsingJd}
+            onClick={handleAnalyzeJobDescription}
+            className="inline-flex min-h-[38px] items-center gap-2 whitespace-nowrap rounded-lg bg-sky-500 px-4 py-1.5 text-xs font-semibold text-slate-950 transition-colors hover:bg-sky-400 disabled:opacity-50"
+          >
+            {isParsingJd ? (
+              <>
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                Analyzing JD...
+              </>
+            ) : (
+              <>
+                <Sparkles className="h-3.5 w-3.5" />
+                Analyze Job Description
+              </>
+            )}
+          </button>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+        <div>
+          <label htmlFor="jd-title" className="block text-xs font-medium text-slate-300">
+            Target Role Title
+          </label>
+          <input
+            id="jd-title"
+            type="text"
+            value={jdTitle}
+            onChange={(e) => setJdTitle(e.target.value)}
+            placeholder="e.g. Senior Cloud / MLOps Engineer"
+            className="mt-1.5 w-full min-h-[40px] rounded-lg border border-slate-800 bg-[#090C10] px-3 text-xs text-white placeholder:text-slate-500 focus:border-sky-500/60 focus:outline-none"
+          />
+        </div>
+
+        <div>
+          <label htmlFor="jd-company" className="block text-xs font-medium text-slate-300">
+            Company Name
+          </label>
+          <input
+            id="jd-company"
+            type="text"
+            value={jdCompany}
+            onChange={(e) => setJdCompany(e.target.value)}
+            placeholder="e.g. Vercel, Anthropic, Stripe"
+            className="mt-1.5 w-full min-h-[40px] rounded-lg border border-slate-800 bg-[#090C10] px-3 text-xs text-white placeholder:text-slate-500 focus:border-sky-500/60 focus:outline-none"
+          />
+        </div>
+
+        <div>
+          <label htmlFor="jd-url" className="block text-xs font-medium text-slate-300">
+            Job Posting URL (optional)
+          </label>
+          <input
+            id="jd-url"
+            type="url"
+            value={jdUrl}
+            onChange={(e) => setJdUrl(e.target.value)}
+            placeholder="https://company.com/careers/role"
+            className="mt-1.5 w-full min-h-[40px] rounded-lg border border-slate-800 bg-[#090C10] px-3 text-xs text-white placeholder:text-slate-500 focus:border-sky-500/60 focus:outline-none"
+          />
+        </div>
+      </div>
+
+      <div>
+        <label htmlFor="jd-raw-text" className="block text-xs font-medium text-slate-300">
+          Job Description & Role Requirements
+        </label>
+        <textarea
+          id="jd-raw-text"
+          rows={4}
+          value={jdRawText}
+          onChange={(e) => setJdRawText(e.target.value)}
+          placeholder="Paste the job description text here (responsibilities, required stack, qualifications)..."
+          className="mt-1.5 w-full rounded-lg border border-slate-800 bg-[#090C10] p-3 text-xs leading-relaxed text-slate-200 placeholder:text-slate-500 focus:border-sky-500/60 focus:outline-none"
+        />
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={handleSaveJdManual}
+            className="min-h-[36px] rounded-lg border border-slate-700 bg-[#090C10] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-slate-600 hover:bg-[#1A212D]"
+          >
+            Save JD Locally
+          </button>
+          {(jobDescription || jdTitle || jdCompany || jdRawText || jdUrl) && (
+            <button
+              type="button"
+              onClick={() => {
+                onSaveJobDescription(null);
+                setJdTitle('');
+                setJdCompany('');
+                setJdUrl('');
+                setJdRawText('');
+                setJdMustHaveSkills([]);
+                setJdResponsibilities([]);
+                setJdFocusSummary('');
+                setStatusMessage('Cleared saved job description.');
+              }}
+              className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-slate-800 px-3 py-1.5 text-xs text-slate-400 hover:border-rose-500/40 hover:text-rose-300"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              Clear JD
+            </button>
+          )}
+        </div>
+        <span className="text-[11px] text-slate-400">
+          Stored locally in IndexedDB; automatically tailors Job Interview live answers.
+        </span>
+      </div>
+
+      {(jdMustHaveSkills.length > 0 || jdResponsibilities.length > 0 || jdFocusSummary) && (
+        <div className="grid grid-cols-1 gap-4 border-t border-slate-800/80 pt-4 lg:grid-cols-12">
+          <div className="space-y-3 lg:col-span-6">
+            {jdMustHaveSkills.length > 0 && (
+              <div className="rounded-lg border border-slate-800 bg-[#090C10] p-3 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-[11px] font-medium uppercase tracking-wider text-sky-400">
+                    Required Stack & Resume Overlap
+                  </p>
+                  {currentProfileSnapshot && (
+                    <span className="font-mono text-[11px] text-slate-300 tabular-nums">
+                      {jdOverlap.overlapPercent}% match ({jdOverlap.matchedSkills.length}/
+                      {jdMustHaveSkills.length})
+                    </span>
+                  )}
+                </div>
+                {jdOverlap.matchedSkills.length > 0 && (
+                  <p className="text-xs leading-relaxed text-emerald-300">
+                    Matched: {jdOverlap.matchedSkills.join(', ')}
+                  </p>
+                )}
+                {jdOverlap.gapSkills.length > 0 && (
+                  <p className="text-xs leading-relaxed text-amber-300/90">
+                    Highlight / Brush Up: {jdOverlap.gapSkills.join(', ')}
+                  </p>
+                )}
+                {!currentProfileSnapshot && (
+                  <p className="text-xs leading-relaxed text-slate-300">
+                    {jdMustHaveSkills.join(', ')}
+                  </p>
+                )}
+              </div>
+            )}
+
+            {jdFocusSummary && (
+              <div className="rounded-lg border border-slate-800 bg-[#090C10] p-3">
+                <p className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
+                  Role Tailoring Strategy
+                </p>
+                <p className="mt-1 text-xs leading-relaxed text-slate-200">{jdFocusSummary}</p>
+              </div>
+            )}
+          </div>
+
+          {jdResponsibilities.length > 0 && (
+            <div className="lg:col-span-6">
+              <div className="h-full rounded-lg border border-slate-800 bg-[#090C10] p-3">
+                <p className="mb-2 text-[11px] font-medium uppercase tracking-wider text-slate-400">
+                  Key Role Expectations
+                </p>
+                <ul className="space-y-1.5">
+                  {jdResponsibilities.map((item, idx) => (
+                    <li key={idx} className="flex items-start gap-2 text-xs text-slate-300">
+                      <span className="mt-1.5 h-1 w-1 shrink-0 rounded-full bg-sky-400" />
+                      <span>{item}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </section>
+  );
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-800 pb-4">
         <div>
           <h2 className="font-display text-lg font-semibold text-white">
-            Personal Resume & Role Context
+            Personal Resume, Job Description & Call Context
           </h2>
           <p className="mt-0.5 text-xs text-slate-400">
             Stored strictly on your device in IndexedDB so live answers cite your real projects and
-            metrics.
+            match your target job or consulting brief.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -565,6 +993,8 @@ export const ResumePanel: React.FC<ResumePanelProps> = ({
           {statusMessage}
         </div>
       )}
+
+      {engagementType === 'interview' && jobDescriptionSection}
 
       {/* GitHub & Portfolio Link Importer */}
       <section
@@ -894,6 +1324,8 @@ export const ResumePanel: React.FC<ResumePanelProps> = ({
           </div>
         )}
       </section>
+
+      {engagementType === 'consulting' && jobDescriptionSection}
 
       <form onSubmit={handleSaveManual} className="grid grid-cols-1 gap-6 lg:grid-cols-12">
         {/* Left Column: Upload & Raw Resume */}

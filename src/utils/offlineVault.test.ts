@@ -87,4 +87,14 @@ test('buildOfflineCoachingAnswer matches saved vault Q&A first, then falls back 
   );
   assert.equal(behavioral.category, 'behavioral');
   assert.match(behavioral.spokenAnswer, /LedgerCore/);
+
+  const tupleVsList = buildOfflineCoachingAnswer(
+    "what's the difference between tuple and list",
+    [],
+    sampleResume
+  );
+  assert.equal(tupleVsList.category, 'technical');
+  assert.match(tupleVsList.spokenAnswer, /mutable|immutable/i);
+  assert.doesNotMatch(tupleVsList.spokenAnswer, /brute-force|sliding window/i);
+  assert.equal(tupleVsList.codeSnippet?.language, 'python');
 });

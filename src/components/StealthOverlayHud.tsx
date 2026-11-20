@@ -5,12 +5,17 @@ import {
   Eye,
   EyeOff,
   ExternalLink,
+  Keyboard,
   Maximize2,
   Minimize2,
   SlidersHorizontal,
   Sparkles,
 } from 'lucide-react';
 import type { CoachingAnswer, EngagementType, OverlaySettings } from '../types';
+import {
+  DEFAULT_TOGGLE_SHORTCUT,
+  formatShortcutFromEvent,
+} from '../utils/shortcutMatcher';
 import { ArchitectureDiagramView } from './ArchitectureDiagramView';
 
 interface StealthOverlayHudProps {
@@ -24,6 +29,7 @@ interface StealthOverlayHudProps {
   engagementType?: EngagementType;
   onUpdateSettings: (patch: Partial<OverlaySettings>) => void;
   onEscalateDeepThinking: (question: string) => void;
+  onRecordingShortcutChange?: (recording: boolean) => void;
 }
 
 export const StealthOverlayHud: React.FC<StealthOverlayHudProps> = ({
@@ -37,11 +43,24 @@ export const StealthOverlayHud: React.FC<StealthOverlayHudProps> = ({
   engagementType = 'interview',
   onUpdateSettings,
   onEscalateDeepThinking,
+  onRecordingShortcutChange,
 }) => {
   const [copiedCode, setCopiedCode] = useState(false);
   const [showAppearance, setShowAppearance] = useState(false);
+  const [isRecordingShortcut, setIsRecordingShortcut] = useState(false);
+  const [shortcutNotice, setShortcutNotice] = useState<string | null>(null);
   const [pipActive, setPipActive] = useState(false);
   const [pipNotice, setPipNotice] = useState<string | null>(null);
+
+  const activeShortcut = settings.toggleShortcut || DEFAULT_TOGGLE_SHORTCUT;
+
+  const setRecordingMode = useCallback(
+    (recording: boolean) => {
+      setIsRecordingShortcut(recording);
+      onRecordingShortcutChange?.(recording);
+    },
+    [onRecordingShortcutChange]
+  );
 
   const handleCopyCode = useCallback(async (code: string) => {
     try {
@@ -53,17 +72,33 @@ export const StealthOverlayHud: React.FC<StealthOverlayHudProps> = ({
     }
   }, []);
 
-  // Global panic-hide hotkey: Alt+H
+  // Capture user's custom Hide / Unhide key combination when Record Shortcut is active
   useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.altKey && e.key.toLowerCase() === 'h') {
-        e.preventDefault();
-        onUpdateSettings({ panicHidden: !settings.panicHidden });
+    if (!isRecordingShortcut) return;
+    const onRecordKeyDown = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+
+      if (e.key === 'Escape') {
+        setRecordingMode(false);
+        setShortcutNotice(null);
+        return;
       }
+
+      const formatted = formatShortcutFromEvent(e);
+      if (!formatted) {
+        setShortcutNotice('Include Ctrl, Alt, Shift, Cmd, or a function key (F1–F12).');
+        return;
+      }
+
+      onUpdateSettings({ toggleShortcut: formatted });
+      setRecordingMode(false);
+      setShortcutNotice(`Shortcut updated to ${formatted}`);
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onUpdateSettings, settings.panicHidden]);
+
+    window.addEventListener('keydown', onRecordKeyDown, true);
+    return () => window.removeEventListener('keydown', onRecordKeyDown, true);
+  }, [isRecordingShortcut, onUpdateSettings, setRecordingMode]);
 
   const openDocumentPiP = useCallback(async () => {
     setPipNotice(null);
@@ -132,7 +167,7 @@ export const StealthOverlayHud: React.FC<StealthOverlayHudProps> = ({
     return (
       <div className="flex items-center justify-between rounded-xl border border-slate-800 bg-[#11161E] px-4 py-3">
         <span className="text-xs text-slate-400">
-          Teleprompter concealed (Alt+H to restore)
+          Teleprompter concealed ({activeShortcut} to restore)
         </span>
         <button
           type="button"
@@ -169,8 +204,12 @@ export const StealthOverlayHud: React.FC<StealthOverlayHudProps> = ({
               <span aria-hidden="true" className="hidden sm:inline">
                 ·
               </span>
-              <span className="hidden sm:inline font-mono text-[11px] whitespace-nowrap">
-                {answer.modelUsed}
+              <span
+                className={`hidden sm:inline font-mono text-[11px] whitespace-nowrap ${
+                  answer.source === 'offline' ? 'text-amber-300' : ''
+                }`}
+              >
+                {answer.source === 'offline' ? `${answer.modelUsed} (Offline Fallback)` : answer.modelUsed}
               </span>
               {typeof answer.firstTokenMs === 'number' && (
                 <>
@@ -243,57 +282,137 @@ export const StealthOverlayHud: React.FC<StealthOverlayHudProps> = ({
           <button
             type="button"
             onClick={() => onUpdateSettings({ panicHidden: true })}
-            title="Hide immediately (Alt+H)"
-            aria-label="Hide overlay (Alt+H)"
+            title={`Hide & cloak immediately (${activeShortcut})`}
+            aria-label={`Hide overlay (${activeShortcut})`}
             className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium text-slate-300 hover:bg-slate-800 hover:text-white"
           >
             <EyeOff className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">Hide</span>
+            <span className="hidden sm:inline">Hide ({activeShortcut})</span>
           </button>
         </div>
       </div>
 
       {showAppearance && (
-        <div className="grid grid-cols-1 gap-4 border-b border-slate-800/80 bg-[#090C10]/80 px-4 py-3 sm:grid-cols-3">
-          <label className="flex flex-col gap-1.5 text-xs text-slate-400">
-            <span className="flex justify-between">
-              <span>Overlay Opacity</span>
-              <span className="font-mono tabular-nums text-slate-200">
-                {Math.round(settings.opacity * 100)}%
+        <div className="space-y-4 border-b border-slate-800/80 bg-[#090C10]/80 px-4 py-3.5">
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+            <label className="flex flex-col gap-1.5 text-xs text-slate-400">
+              <span className="flex justify-between">
+                <span>Overlay Opacity</span>
+                <span className="font-mono tabular-nums text-slate-200">
+                  {Math.round(settings.opacity * 100)}%
+                </span>
               </span>
-            </span>
-            <input
-              type="range"
-              min={0.35}
-              max={0.98}
-              step={0.05}
-              value={settings.opacity}
-              onChange={(e) => onUpdateSettings({ opacity: Number(e.target.value) })}
-              className="accent-sky-400"
-            />
-          </label>
+              <input
+                type="range"
+                min={0.35}
+                max={0.98}
+                step={0.05}
+                value={settings.opacity}
+                onChange={(e) => onUpdateSettings({ opacity: Number(e.target.value) })}
+                className="accent-sky-400"
+              />
+            </label>
 
-          <label className="flex flex-col gap-1.5 text-xs text-slate-400">
-            <span className="flex justify-between">
-              <span>Teleprompter Text</span>
-              <span className="font-mono tabular-nums text-slate-200">{settings.fontSize}px</span>
-            </span>
-            <input
-              type="range"
-              min={14}
-              max={22}
-              step={1}
-              value={settings.fontSize}
-              onChange={(e) => onUpdateSettings({ fontSize: Number(e.target.value) })}
-              className="accent-sky-400"
-            />
-          </label>
+            <label className="flex flex-col gap-1.5 text-xs text-slate-400">
+              <span className="flex justify-between">
+                <span>Teleprompter Text</span>
+                <span className="font-mono tabular-nums text-slate-200">{settings.fontSize}px</span>
+              </span>
+              <input
+                type="range"
+                min={14}
+                max={22}
+                step={1}
+                value={settings.fontSize}
+                onChange={(e) => onUpdateSettings({ fontSize: Number(e.target.value) })}
+                className="accent-sky-400"
+              />
+            </label>
 
-          <div className="flex items-center justify-between gap-2 text-xs text-slate-400">
-            <span>Screen-Share Isolation Tip</span>
-            <span className="text-right text-[11px] text-slate-400">
-              Share single tab/window or use mobile PWA companion
-            </span>
+            <div className="flex flex-col justify-between gap-1.5 text-xs text-slate-400">
+              <span>When Shortcut Pressed</span>
+              <div
+                role="group"
+                aria-label="Hide shortcut scope"
+                className="grid grid-cols-2 gap-1 rounded-lg border border-slate-800 bg-[#11161E] p-1"
+              >
+                <button
+                  type="button"
+                  onClick={() => onUpdateSettings({ cloakWorkspaceOnHide: true })}
+                  className={`min-h-[30px] rounded px-2 text-[11px] font-medium transition-colors ${
+                    settings.cloakWorkspaceOnHide !== false
+                      ? 'bg-[#1A212D] text-sky-300'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  Cloak Entire App
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onUpdateSettings({ cloakWorkspaceOnHide: false })}
+                  className={`min-h-[30px] rounded px-2 text-[11px] font-medium transition-colors ${
+                    settings.cloakWorkspaceOnHide === false
+                      ? 'bg-[#1A212D] text-sky-300'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  HUD Only
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* Custom Command Shortcut Configurator */}
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-800/80 pt-3">
+            <div className="space-y-0.5">
+              <p className="flex items-center gap-1.5 text-xs font-medium text-slate-200">
+                <Keyboard className="h-3.5 w-3.5 text-sky-400" />
+                Hide / Unhide Command Shortcut:{' '}
+                <span className="rounded border border-slate-700 bg-[#11161E] px-2 py-0.5 font-mono text-[11px] text-sky-300">
+                  {activeShortcut}
+                </span>
+              </p>
+              <p className="text-[11px] text-slate-400">
+                {shortcutNotice ||
+                  'Works globally inside this app tab—switch quickly between blank scratchpad and teleprompter.'}
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setShortcutNotice(null);
+                  setRecordingMode(!isRecordingShortcut);
+                }}
+                className={`min-h-[34px] rounded-lg border px-3 py-1 text-xs font-medium transition-colors ${
+                  isRecordingShortcut
+                    ? 'border-sky-400 bg-sky-500/20 text-sky-200'
+                    : 'border-slate-700 bg-[#11161E] text-slate-200 hover:border-slate-600'
+                }`}
+              >
+                {isRecordingShortcut ? 'Press keys now (Esc cancels)...' : 'Record Custom Shortcut'}
+              </button>
+
+              {(['Alt+H', 'Ctrl+Shift+H', 'Ctrl+Shift+Space', 'F9'] as const).map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() => {
+                    setRecordingMode(false);
+                    setShortcutNotice(`Shortcut set to ${preset}`);
+                    onUpdateSettings({ toggleShortcut: preset });
+                  }}
+                  className={`min-h-[34px] rounded-lg border px-2.5 py-1 font-mono text-[11px] transition-colors ${
+                    activeShortcut === preset
+                      ? 'border-sky-500/50 bg-sky-500/15 text-sky-300'
+                      : 'border-slate-800 bg-[#11161E] text-slate-400 hover:border-slate-700 hover:text-slate-200'
+                  }`}
+                >
+                  {preset}
+                </button>
+              ))}
+            </div>
           </div>
         </div>
       )}

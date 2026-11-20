@@ -1,0 +1,58 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  isTransientModelError,
+  raceWithTimeout,
+  withModelFailover,
+} from './modelFailover.ts';
+
+describe('modelFailover', () => {
+  it('detects transient timeout and capacity errors', () => {
+    assert.equal(isTransientModelError(new Error('503 UNAVAILABLE')), true);
+    assert.equal(isTransientModelError(new Error('Request timed out (ETIMEDOUT)')), true);
+    assert.equal(isTransientModelError(new Error('400 INVALID_ARGUMENT')), false);
+  });
+
+  it('fails over immediately to fallback model when primary hangs past attemptTimeoutMs', async () => {
+    const called: string[] = [];
+    const { result, modelUsed } = await withModelFailover(
+      'gemini-3.1-flash-lite',
+      'gemini-4-hydrogen',
+      async (model) => {
+        called.push(model);
+        if (model === 'gemini-3.1-flash-lite') {
+          await new Promise((r) => setTimeout(r, 400));
+          return 'slow-primary';
+        }
+        return 'fast-fallback';
+      },
+      { attemptTimeoutMs: 40, retryDelayMs: 5 }
+    );
+
+    assert.equal(modelUsed, 'gemini-4-hydrogen');
+    assert.equal(result, 'fast-fallback');
+    assert.deepEqual(called, ['gemini-3.1-flash-lite', 'gemini-4-hydrogen']);
+  });
+
+  it('does not swallow non-transient errors', async () => {
+    await assert.rejects(
+      () =>
+        withModelFailover(
+          'gemini-3.1-flash-lite',
+          'gemini-4-hydrogen',
+          async () => {
+            throw new Error('403 PERMISSION_DENIED');
+          },
+          { attemptTimeoutMs: 500 }
+        ),
+      /PERMISSION_DENIED/
+    );
+  });
+
+  it('rejects stalled promises in raceWithTimeout', async () => {
+    await assert.rejects(
+      () => raceWithTimeout(new Promise(() => {}), 25, 'Stream open'),
+      /ETIMEDOUT/
+    );
+  });
+});

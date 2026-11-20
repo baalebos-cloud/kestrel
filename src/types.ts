@@ -38,6 +38,18 @@ export interface ConsultingBrief {
   updatedAt: number;
 }
 
+export interface JobDescriptionProfile {
+  id: string;
+  jobTitle: string;
+  companyName: string;
+  rawText: string;
+  sourceUrl?: string;
+  mustHaveSkills: string[];
+  keyResponsibilities: string[];
+  focusSummary: string;
+  updatedAt: number;
+}
+
 export interface DiagramNode {
   id: string;
   label: string;
@@ -126,4 +138,6 @@ export interface OverlaySettings {
   autoDetectQuestions: boolean;
   deepThinkingDefault: boolean;
   engagementType: EngagementType;
+  toggleShortcut: string;
+  cloakWorkspaceOnHide: boolean;
 }

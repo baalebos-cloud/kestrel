@@ -19,6 +19,7 @@ import type {
   ConsultingBrief,
   EngagementType,
   InterviewMode,
+  JobDescriptionProfile,
   OverlaySettings,
   ResumeProfile,
   SavedSession,
@@ -28,11 +29,13 @@ import {
   DEFAULT_OVERLAY_SETTINGS,
   loadChatHistory,
   loadConsultingBrief,
+  loadJobDescription,
   loadOverlaySettings,
   loadResumeProfile,
   loadSavedSessions,
   saveChatHistory,
   saveConsultingBrief,
+  saveJobDescription,
   saveOverlaySettings,
   saveResumeProfile,
   saveSessions,
@@ -40,6 +43,8 @@ import {
 import { detectCompletedQuestion, normalizeCoachingAnswer } from './utils/questionDetector';
 import { buildOfflineCoachingAnswer } from './utils/offlineVault';
 import { getQuickPromptsForEngagement } from './utils/consultingPrep';
+import { computeResumeJobOverlap } from './utils/jobDescription';
+import { DEFAULT_TOGGLE_SHORTCUT, matchesShortcut } from './utils/shortcutMatcher';
 import { useLiveTranscription } from './hooks/useAudioPipeline';
 import { useOnlineStatus } from './hooks/usePWAInstall';
 import { StealthOverlayHud } from './components/StealthOverlayHud';
@@ -57,6 +62,7 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('overlay');
   const [mode, setMode] = useState<InterviewMode>('auto');
   const [resume, setResume] = useState<ResumeProfile | null>(null);
+  const [jobDescription, setJobDescription] = useState<JobDescriptionProfile | null>(null);
   const [consultingBrief, setConsultingBrief] = useState<ConsultingBrief | null>(null);
   const [sessions, setSessions] = useState<SavedSession[]>([]);
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
@@ -80,6 +86,8 @@ export default function App() {
   const [manualQuestion, setManualQuestion] = useState('');
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [errorNotice, setErrorNotice] = useState<string | null>(null);
+  const [isRecordingShortcut, setIsRecordingShortcut] = useState(false);
+  const [scratchpadNotes, setScratchpadNotes] = useState('');
 
   const audioFileInputRef = useRef<HTMLInputElement | null>(null);
   const transcriptContainerRef = useRef<HTMLDivElement | null>(null);
@@ -106,15 +114,23 @@ export default function App() {
   // Hydrate local IndexedDB on boot
   useEffect(() => {
     void (async () => {
-      const [loadedResume, loadedBrief, loadedSessions, loadedChat, loadedSettings] =
-        await Promise.all([
-          loadResumeProfile(),
-          loadConsultingBrief(),
-          loadSavedSessions(),
-          loadChatHistory(),
-          loadOverlaySettings(),
-        ]);
+      const [
+        loadedResume,
+        loadedJobDescription,
+        loadedBrief,
+        loadedSessions,
+        loadedChat,
+        loadedSettings,
+      ] = await Promise.all([
+        loadResumeProfile(),
+        loadJobDescription(),
+        loadConsultingBrief(),
+        loadSavedSessions(),
+        loadChatHistory(),
+        loadOverlaySettings(),
+      ]);
       setResume(loadedResume);
+      setJobDescription(loadedJobDescription);
       setConsultingBrief(loadedBrief);
       setSessions(loadedSessions);
       setChatMessages(loadedChat);
@@ -150,6 +166,14 @@ export default function App() {
     void saveResumeProfile(next);
   }, []);
 
+  const handleSaveJobDescription = useCallback((next: JobDescriptionProfile | null) => {
+    setJobDescription(next);
+    void saveJobDescription(next);
+    if (next?.companyName) {
+      setSessionCompany((prev) => (prev.trim() ? prev : next.companyName));
+    }
+  }, []);
+
   const handleSaveConsultingBrief = useCallback((next: ConsultingBrief | null) => {
     setConsultingBrief(next);
     void saveConsultingBrief(next);
@@ -179,7 +203,7 @@ export default function App() {
 
       // Offline fallback works seamlessly without internet
       if (!isOnline) {
-        const offlineAns = buildOfflineCoachingAnswer(cleanQ, sessions, resume);
+        const offlineAns = buildOfflineCoachingAnswer(cleanQ, sessions, resume, jobDescription);
         setCurrentAnswer(offlineAns);
         setAnswerHistory((prev) => [offlineAns, ...prev]);
         setIsGenerating(false);
@@ -188,10 +212,17 @@ export default function App() {
 
       const controller = new AbortController();
       streamAbortRef.current = controller;
-      const timeoutId = setTimeout(() => controller.abort(), useDeep ? 45000 : 25000);
+      const initialTimeoutMs = useDeep ? 50000 : 35000;
+      let timeoutId = setTimeout(() => controller.abort(), initialTimeoutMs);
+      const resetWatchdog = (ms: number) => {
+        clearTimeout(timeoutId);
+        timeoutId = setTimeout(() => controller.abort(), ms);
+      };
+
       const startedAt = performance.now();
       let firstTokenMs: number | undefined;
       let streamedText = '';
+      let promotedAnswerId: string | null = null;
       let doneReceived = false;
 
       try {
@@ -203,6 +234,7 @@ export default function App() {
             question: cleanQ,
             mode,
             resume,
+            jobDescription,
             engagementType,
             consultingBrief,
             deepThinking: useDeep,
@@ -247,6 +279,7 @@ export default function App() {
             const payload = JSON.parse(dataLines.join('\n')) as Record<string, unknown>;
 
             if (eventName === 'chunk') {
+              resetWatchdog(18000);
               const textPart = String(payload.text || '');
               if (textPart) {
                 if (firstTokenMs === undefined && textPart.trim().length > 0) {
@@ -254,6 +287,35 @@ export default function App() {
                 }
                 streamedText += textPart;
                 setStreamingAnswerText(streamedText);
+              }
+            } else if (eventName === 'spoken_done') {
+              resetWatchdog(10000);
+              const spokenSoFar = String(payload.spokenAnswer || streamedText).trim();
+              if (spokenSoFar) {
+                const spokenMs = Math.round(performance.now() - startedAt);
+                const partial = normalizeCoachingAnswer(
+                  {
+                    question: cleanQ,
+                    category: payload.category,
+                    spokenAnswer: spokenSoFar,
+                  },
+                  cleanQ,
+                  String(
+                    payload.modelUsed || (useDeep ? 'gemini-4-hydrogen' : 'gemini-3.1-flash-lite')
+                  ),
+                  Boolean(payload.deepThinking),
+                  'live'
+                );
+                const withTiming: CoachingAnswer = {
+                  ...partial,
+                  firstTokenMs: firstTokenMs ?? spokenMs,
+                  totalMs: spokenMs,
+                };
+                promotedAnswerId = withTiming.id;
+                setCurrentAnswer(withTiming);
+                setAnswerHistory((prev) => [withTiming, ...prev]);
+                setStreamingAnswerText('');
+                setIsGenerating(false);
               }
             } else if (eventName === 'done') {
               const totalMs = Math.round(performance.now() - startedAt);
@@ -268,11 +330,18 @@ export default function App() {
               );
               const withTiming: CoachingAnswer = {
                 ...normalized,
+                ...(promotedAnswerId ? { id: promotedAnswerId } : {}),
                 firstTokenMs: firstTokenMs ?? totalMs,
                 totalMs,
               };
               setCurrentAnswer(withTiming);
-              setAnswerHistory((prev) => [withTiming, ...prev]);
+              if (promotedAnswerId) {
+                setAnswerHistory((prev) =>
+                  prev.map((item) => (item.id === promotedAnswerId ? withTiming : item))
+                );
+              } else {
+                setAnswerHistory((prev) => [withTiming, ...prev]);
+              }
               doneReceived = true;
             } else if (eventName === 'error') {
               throw new Error(String(payload.error || 'Live stream interrupted.'));
@@ -280,7 +349,7 @@ export default function App() {
           }
         }
 
-        if (!doneReceived && streamedText.trim().length > 0) {
+        if (!doneReceived && !promotedAnswerId && streamedText.trim().length > 0) {
           const totalMs = Math.round(performance.now() - startedAt);
           const partial = normalizeCoachingAnswer(
             { spokenAnswer: streamedText.trim() },
@@ -303,16 +372,84 @@ export default function App() {
         if (controller.signal.aborted && streamAbortRef.current !== controller) {
           return;
         }
-        const msg =
-          err instanceof Error && err.name === 'AbortError'
-            ? 'Live response timed out.'
-            : err instanceof Error
-            ? err.message
-            : 'Live API unreachable.';
-        setErrorNotice(`${msg} Showing local offline synthesis.`);
-        const fallbackAns = buildOfflineCoachingAnswer(cleanQ, sessions, resume);
-        setCurrentAnswer(fallbackAns);
-        setAnswerHistory((prev) => [fallbackAns, ...prev]);
+        // Preserve already streamed live output rather than discarding it for offline fallback
+        if (streamedText.trim().length > 0 && !promotedAnswerId) {
+          const totalMs = Math.round(performance.now() - startedAt);
+          const rescued = normalizeCoachingAnswer(
+            { spokenAnswer: streamedText.trim() },
+            cleanQ,
+            useDeep ? 'gemini-4-hydrogen' : 'gemini-3.1-flash-lite',
+            useDeep,
+            'live'
+          );
+          const withTiming: CoachingAnswer = {
+            ...rescued,
+            firstTokenMs: firstTokenMs ?? totalMs,
+            totalMs,
+          };
+          setCurrentAnswer(withTiming);
+          setAnswerHistory((prev) => [withTiming, ...prev]);
+        } else if (!promotedAnswerId) {
+          // Automatic non-streaming fallback if SSE transport stalled/failed before first token
+          try {
+            const directRes = await fetch('/api/interview/answer', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              signal: AbortSignal.timeout(useDeep ? 28000 : 14000),
+              body: JSON.stringify({
+                question: cleanQ,
+                mode,
+                resume,
+                jobDescription,
+                engagementType,
+                consultingBrief,
+                deepThinking: useDeep,
+                conversationContext: transcriptRef.current.slice(-6).map((t) => t.text),
+              }),
+            });
+            if (directRes.ok) {
+              const directData = (await directRes.json()) as {
+                answer?: Record<string, unknown>;
+                modelUsed?: string;
+                deepThinking?: boolean;
+              };
+              if (directData.answer) {
+                const totalMs = Math.round(performance.now() - startedAt);
+                const recovered = normalizeCoachingAnswer(
+                  directData.answer,
+                  cleanQ,
+                  String(
+                    directData.modelUsed ||
+                      (useDeep ? 'gemini-4-hydrogen' : 'gemini-3.1-flash-lite')
+                  ),
+                  Boolean(directData.deepThinking),
+                  'live'
+                );
+                const withTiming: CoachingAnswer = {
+                  ...recovered,
+                  firstTokenMs: totalMs,
+                  totalMs,
+                };
+                setCurrentAnswer(withTiming);
+                setAnswerHistory((prev) => [withTiming, ...prev]);
+                return;
+              }
+            }
+          } catch {
+            // Fall through to offline synthesis only if direct JSON endpoint also failed
+          }
+
+          const msg =
+            err instanceof Error && err.name === 'AbortError'
+              ? 'Live response timed out.'
+              : err instanceof Error
+              ? err.message
+              : 'Live API unreachable.';
+          setErrorNotice(`${msg} Showing local offline synthesis.`);
+          const fallbackAns = buildOfflineCoachingAnswer(cleanQ, sessions, resume, jobDescription);
+          setCurrentAnswer(fallbackAns);
+          setAnswerHistory((prev) => [fallbackAns, ...prev]);
+        }
       } finally {
         clearTimeout(timeoutId);
         if (streamAbortRef.current === controller) {
@@ -321,7 +458,16 @@ export default function App() {
         }
       }
     },
-    [consultingBrief, engagementType, isOnline, mode, overlaySettings.deepThinkingDefault, resume, sessions]
+    [
+      consultingBrief,
+      engagementType,
+      isOnline,
+      jobDescription,
+      mode,
+      overlaySettings.deepThinkingDefault,
+      resume,
+      sessions,
+    ]
   );
 
   // Automatic question detection pipeline when final or settled speech chunks arrive
@@ -375,6 +521,7 @@ export default function App() {
           const res = await fetch('/api/interview/detect-question', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
+            signal: AbortSignal.timeout(5500),
             body: JSON.stringify({
               transcriptWindow: recentChunks.join(' '),
               recentlyAnswered: answeredQuestionsRef.current.slice(-6),
@@ -428,6 +575,25 @@ export default function App() {
       }
     };
   }, []);
+
+  // Global custom command shortcut to cloak/uncloak workspace or HUD cleanly
+  useEffect(() => {
+    const onGlobalKeyDown = (e: KeyboardEvent) => {
+      if (isRecordingShortcut) return;
+      const combo = overlaySettings.toggleShortcut || DEFAULT_TOGGLE_SHORTCUT;
+      if (matchesShortcut(e, combo)) {
+        e.preventDefault();
+        updateOverlaySettings({ panicHidden: !overlaySettings.panicHidden });
+      }
+    };
+    window.addEventListener('keydown', onGlobalKeyDown);
+    return () => window.removeEventListener('keydown', onGlobalKeyDown);
+  }, [
+    isRecordingShortcut,
+    overlaySettings.panicHidden,
+    overlaySettings.toggleShortcut,
+    updateOverlaySettings,
+  ]);
 
   const handleAudioFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -540,6 +706,37 @@ export default function App() {
     }
   };
 
+  if (overlaySettings.panicHidden && overlaySettings.cloakWorkspaceOnHide !== false) {
+    return (
+      <div
+        id="cloaked-scratchpad-view"
+        className="min-h-screen bg-[#090C10] text-slate-200 flex flex-col"
+      >
+        <div className="mx-auto flex w-full max-w-4xl flex-1 flex-col px-6 py-8">
+          <div className="flex items-center justify-between border-b border-slate-800/80 pb-3">
+            <span className="font-mono text-xs font-medium text-slate-400">Scratchpad</span>
+            <button
+              type="button"
+              aria-label="Restore workspace"
+              title={`Restore (${overlaySettings.toggleShortcut || DEFAULT_TOGGLE_SHORTCUT})`}
+              onClick={() => updateOverlaySettings({ panicHidden: false })}
+              className="rounded px-2 py-1 font-mono text-[11px] text-slate-500 hover:bg-slate-800/60 hover:text-slate-300"
+            >
+              Restore
+            </button>
+          </div>
+          <textarea
+            aria-label="Scratchpad notes"
+            value={scratchpadNotes}
+            onChange={(e) => setScratchpadNotes(e.target.value)}
+            placeholder="Notes..."
+            className="mt-4 flex-1 w-full resize-none bg-transparent font-mono text-sm leading-relaxed text-slate-300 placeholder:text-slate-600 focus:outline-none"
+          />
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="min-h-screen bg-[#090C10] text-[#F3F6FA] pb-20 md:pb-8">
       {/* Top Bar Contract: [Brand] — [4 Nav Links] — [1 Primary Action] */}
@@ -617,6 +814,17 @@ export default function App() {
             <span className="truncate font-medium text-slate-200">
               {resume ? `${resume.fullName} · ${resume.targetRole}` : 'No resume loaded'}
             </span>
+            {engagementType === 'interview' && jobDescription && (
+              <>
+                <span aria-hidden="true" className="hidden md:inline">
+                  ·
+                </span>
+                <span className="hidden md:inline truncate max-w-[260px] text-sky-300">
+                  Target: {jobDescription.jobTitle}
+                  {jobDescription.companyName ? ` @ ${jobDescription.companyName}` : ''}
+                </span>
+              </>
+            )}
             <span aria-hidden="true" className="hidden sm:inline">
               ·
             </span>
@@ -660,7 +868,7 @@ export default function App() {
                 </button>
               ))}
             </div>
-            <PWAInstallButton />
+            <PWAInstallButton toggleShortcut={overlaySettings.toggleShortcut || DEFAULT_TOGGLE_SHORTCUT} />
           </div>
         </div>
 
@@ -670,13 +878,24 @@ export default function App() {
             className="mb-4 flex items-center justify-between gap-3 rounded-lg border border-rose-500/40 bg-rose-950/30 px-4 py-2.5 text-xs text-rose-200"
           >
             <span>{errorNotice}</span>
-            <button
-              type="button"
-              onClick={() => setErrorNotice(null)}
-              className="text-rose-300 hover:text-white"
-            >
-              Dismiss
-            </button>
+            <div className="flex items-center gap-3 shrink-0">
+              {activeQuestion && isOnline && (
+                <button
+                  type="button"
+                  onClick={() => void requestAnswerForQuestion(activeQuestion)}
+                  className="font-medium text-sky-300 hover:text-sky-200"
+                >
+                  Retry Live
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setErrorNotice(null)}
+                className="text-rose-300 hover:text-white"
+              >
+                Dismiss
+              </button>
+            </div>
           </div>
         )}
 
@@ -809,6 +1028,7 @@ export default function App() {
                 engagementType={engagementType}
                 onUpdateSettings={updateOverlaySettings}
                 onEscalateDeepThinking={(q) => void requestAnswerForQuestion(q, true)}
+                onRecordingShortcutChange={setIsRecordingShortcut}
               />
 
               {/* Direct Question Prompt / Live Simulation Bar */}
@@ -993,6 +1213,36 @@ export default function App() {
                   </button>
                 </div>
 
+                {engagementType === 'interview' && (
+                  <div className="rounded-lg border border-slate-800 bg-[#090C10] p-2.5 text-xs space-y-1">
+                    {jobDescription ? (
+                      <>
+                        <div className="flex items-center justify-between gap-2">
+                          <p className="font-medium text-sky-300 truncate">
+                            {jobDescription.jobTitle}
+                            {jobDescription.companyName ? ` @ ${jobDescription.companyName}` : ''}
+                          </p>
+                          {resume && jobDescription.mustHaveSkills.length > 0 && (
+                            <span className="font-mono text-[10px] text-emerald-300 shrink-0 tabular-nums">
+                              {computeResumeJobOverlap(resume, jobDescription).overlapPercent}% fit
+                            </span>
+                          )}
+                        </div>
+                        {jobDescription.mustHaveSkills.length > 0 && (
+                          <p className="text-[11px] text-slate-300 line-clamp-2">
+                            Stack: {jobDescription.mustHaveSkills.slice(0, 6).join(' · ')}
+                          </p>
+                        )}
+                      </>
+                    ) : (
+                      <p className="text-[11px] text-slate-400">
+                        No Target Job Description loaded. Upload or paste a JD in Resume Context to
+                        tailor interview answers to a specific role.
+                      </p>
+                    )}
+                  </div>
+                )}
+
                 {engagementType === 'consulting' && (
                   <div className="rounded-lg border border-slate-800 bg-[#090C10] p-2.5 text-xs space-y-1">
                     {consultingBrief ? (
@@ -1061,6 +1311,7 @@ export default function App() {
             messages={chatMessages}
             onUpdateMessages={handleUpdateChat}
             resume={resume}
+            jobDescription={jobDescription}
             consultingBrief={consultingBrief}
             engagementType={engagementType}
             isOnline={isOnline}
@@ -1072,6 +1323,8 @@ export default function App() {
             <ResumePanel
               profile={resume}
               onSaveProfile={handleSaveResume}
+              jobDescription={jobDescription}
+              onSaveJobDescription={handleSaveJobDescription}
               consultingBrief={consultingBrief}
               onSaveConsultingBrief={handleSaveConsultingBrief}
               engagementType={engagementType}

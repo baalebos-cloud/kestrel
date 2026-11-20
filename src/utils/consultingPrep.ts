@@ -5,9 +5,14 @@ import type {
   QuestionCategory,
 } from '../types';
 
-export function buildConsultingContextBlock(brief?: Partial<ConsultingBrief> | null): string {
+export function buildConsultingContextBlock(
+  brief?: Partial<ConsultingBrief> | null,
+  options: { compact?: boolean } = {}
+): string {
   if (!brief) return '';
   const parts: string[] = [];
+  const compact = Boolean(options.compact);
+
   if (brief.clientTopic?.trim()) parts.push(`Engagement Topic: ${brief.clientTopic.trim()}`);
   if (brief.targetCompanies?.trim()) {
     parts.push(`Target Companies / Landscape: ${brief.targetCompanies.trim()}`);
@@ -16,16 +21,20 @@ export function buildConsultingContextBlock(brief?: Partial<ConsultingBrief> | n
   if (brief.advisorSummary?.trim()) {
     parts.push(`Advisory Focus: ${brief.advisorSummary.trim()}`);
   }
+  const hasStructured =
+    Boolean(brief.clientTopic?.trim() && brief.targetCompanies?.trim()) ||
+    (Array.isArray(brief.prepTalkingPoints) && brief.prepTalkingPoints.length > 0);
+
   if (Array.isArray(brief.prepTalkingPoints) && brief.prepTalkingPoints.length > 0) {
     parts.push(
       `Prepared Talking Points:\n${brief.prepTalkingPoints
-        .slice(0, 6)
+        .slice(0, compact ? 4 : 6)
         .map((pt) => `- ${pt}`)
         .join('\n')}`
     );
   }
-  if (brief.rawBrief?.trim()) {
-    parts.push(`Client Email / Brief Excerpt:\n${brief.rawBrief.trim().slice(0, 2200)}`);
+  if (brief.rawBrief?.trim() && (!compact || !hasStructured)) {
+    parts.push(`Client Email / Brief Excerpt:\n${brief.rawBrief.trim().slice(0, compact ? 900 : 2200)}`);
   }
   if (parts.length === 0) return '';
   parts.push(

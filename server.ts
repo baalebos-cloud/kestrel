@@ -23,7 +23,9 @@ import {
   buildConsultingContextBlock,
   resolveCoachingCategory,
 } from './src/utils/consultingPrep.ts';
-import type { ConsultingBrief, EngagementType } from './src/types.ts';
+import { buildJobDescriptionContextBlock } from './src/utils/jobDescription.ts';
+import { withModelFailover } from './src/utils/modelFailover.ts';
+import type { ConsultingBrief, EngagementType, JobDescriptionProfile } from './src/types.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -46,46 +48,6 @@ function getAiClient(apiVersion?: string): GoogleGenAI {
   });
 }
 
-function isTransientError(err: unknown): boolean {
-  const raw = err instanceof Error ? err.message : String(err);
-  return (
-    raw.includes('503') ||
-    raw.includes('UNAVAILABLE') ||
-    raw.includes('high demand') ||
-    raw.includes('RESOURCE_EXHAUSTED') ||
-    raw.includes('429') ||
-    raw.includes('ECONNRESET') ||
-    raw.includes('ETIMEDOUT')
-  );
-}
-
-async function withModelFailover<T>(
-  primaryModel: string,
-  fallbackModel: string,
-  run: (modelToUse: string) => Promise<T>
-): Promise<{ result: T; modelUsed: string }> {
-  try {
-    const result = await run(primaryModel);
-    return { result, modelUsed: primaryModel };
-  } catch (err) {
-    if (!isTransientError(err)) {
-      throw err;
-    }
-    // Brief jitter retry on primary, then immediate failover to fallback model
-    await new Promise((r) => setTimeout(r, 250));
-    try {
-      const result = await run(primaryModel);
-      return { result, modelUsed: primaryModel };
-    } catch (retryErr) {
-      if (!isTransientError(retryErr) || fallbackModel === primaryModel) {
-        throw retryErr;
-      }
-      const result = await run(fallbackModel);
-      return { result, modelUsed: fallbackModel };
-    }
-  }
-}
-
 function formatGeminiError(err: unknown): { status: number; message: string } {
   const raw = err instanceof Error ? err.message : String(err);
   if (raw.includes('PERMISSION_DENIED') || raw.includes('API_KEY_INVALID') || raw.includes('403')) {
@@ -94,11 +56,17 @@ function formatGeminiError(err: unknown): { status: number; message: string } {
       message: 'API key permission issue. Please verify your key in Settings > Secrets.',
     };
   }
-  if (raw.includes('503') || raw.includes('UNAVAILABLE') || raw.includes('high demand')) {
+  if (
+    raw.includes('503') ||
+    raw.includes('UNAVAILABLE') ||
+    raw.includes('high demand') ||
+    raw.includes('ETIMEDOUT') ||
+    raw.includes('TIMED_OUT')
+  ) {
     return {
       status: 503,
       message:
-        'Gemini is experiencing a brief traffic spike right now. Please retry in a couple of seconds or use Offline Vault mode.',
+        'Live model upstream stalled or hit high demand. Retrying or using Offline Vault keeps your answer moving.',
     };
   }
   if (raw.includes('RESOURCE_EXHAUSTED') || raw.includes('429')) {
@@ -139,27 +107,40 @@ interface ResumePayload {
   portfolioUrl?: string;
 }
 
-function buildResumeContextBlock(resume?: ResumePayload | null): string {
+function buildResumeContextBlock(
+  resume?: ResumePayload | null,
+  options: { compact?: boolean } = {}
+): string {
   if (!resume) {
     return 'No candidate resume uploaded yet. Provide crisp, senior-level general engineering examples.';
   }
+  const compact = Boolean(options.compact);
   const projectLines = (resume.projects || [])
-    .slice(0, 8)
+    .slice(0, compact ? 5 : 8)
     .map(
       (p) =>
         `- ${p.name}: ${p.impact}${p.techStack?.length ? ` [${p.techStack.join(', ')}]` : ''}`
     )
     .join('\n');
 
+  const hasStructured =
+    Boolean(resume.summary?.trim()) ||
+    Boolean(resume.coreSkills?.length && resume.coreSkills.length >= 3) ||
+    Boolean(resume.projects?.length);
+
   return [
     `Candidate: ${resume.fullName || 'Candidate'}`,
     `Target Role: ${resume.targetRole || 'Software Engineer'}`,
-    resume.githubUrl ? `GitHub: ${resume.githubUrl}` : '',
-    resume.portfolioUrl ? `Portfolio: ${resume.portfolioUrl}` : '',
+    !compact && resume.githubUrl ? `GitHub: ${resume.githubUrl}` : '',
+    !compact && resume.portfolioUrl ? `Portfolio: ${resume.portfolioUrl}` : '',
     resume.summary ? `Summary: ${resume.summary}` : '',
-    resume.coreSkills?.length ? `Core Skills: ${resume.coreSkills.join(', ')}` : '',
+    resume.coreSkills?.length
+      ? `Core Skills: ${resume.coreSkills.slice(0, compact ? 14 : 24).join(', ')}`
+      : '',
     projectLines ? `Key Projects & Repositories:\n${projectLines}` : '',
-    resume.rawText ? `Resume & Portfolio Excerpt:\n${resume.rawText.slice(0, 5000)}` : '',
+    resume.rawText && (!compact || !hasStructured)
+      ? `Resume & Portfolio Excerpt:\n${resume.rawText.slice(0, compact ? 1200 : 5000)}`
+      : '',
   ]
     .filter(Boolean)
     .join('\n');
@@ -996,6 +977,164 @@ Rules:
     }
   });
 
+  // 1d. Job Description Parser & Role-Tailoring Synthesizer (text, PDF, or public URL)
+  app.post('/api/job/parse', async (req, res) => {
+    try {
+      const { rawText, fileBase64, mimeType, jobUrl, jobTitle, companyName, resume } =
+        req.body as {
+          rawText?: string;
+          fileBase64?: string;
+          mimeType?: string;
+          jobUrl?: string;
+          jobTitle?: string;
+          companyName?: string;
+          resume?: ResumePayload | null;
+        };
+
+      let resolvedUrl = '';
+      let fetchedUrlText = '';
+
+      if (jobUrl?.trim()) {
+        const normalized = normalizeUrlInput(jobUrl);
+        if (!normalized || !isSafePublicUrl(normalized)) {
+          res.status(400).json({ error: 'Enter a valid public job posting URL (https://...).' });
+          return;
+        }
+        resolvedUrl = normalized;
+        try {
+          const fetched = await fetchPublicHtmlText(normalized);
+          fetchedUrlText = fetched.text;
+        } catch (fetchErr) {
+          if (!rawText?.trim() && !fileBase64) {
+            res.status(422).json({
+              error: `Could not fetch job posting URL (${
+                fetchErr instanceof Error ? fetchErr.message : 'network error'
+              }). Paste the job description text directly instead.`,
+            });
+            return;
+          }
+        }
+      }
+
+      const combinedText = [fetchedUrlText, rawText?.trim()].filter(Boolean).join('\n\n').trim();
+      if (!combinedText && !fileBase64) {
+        res.status(400).json({
+          error: 'Paste job description text, upload a JD file (.pdf/.txt/.md), or enter a public job URL.',
+        });
+        return;
+      }
+
+      const ai = getAiClient();
+      const resumeBlock = buildResumeContextBlock(resume);
+      const promptText = `Extract structured interview tailoring data from this Job Description.${
+        jobTitle?.trim() ? ` Target Title hint: ${jobTitle.trim()}.` : ''
+      }${companyName?.trim() ? ` Company hint: ${companyName.trim()}.` : ''}
+
+Candidate Profile (for tailoring focus):
+${resumeBlock}
+
+Rules:
+- Keep "mustHaveSkills" to 6–14 crisp technology/domain names directly requested by the role.
+- Keep "keyResponsibilities" to 3–5 concise action bullets.
+- Set "focusSummary" to 1–2 sentences advising how the candidate should angle their stories and system design examples for this role.
+- Set "extractedText" to a clean, plain-text, human-readable version of the job description (max 4500 chars; no markdown code blocks).`;
+
+      const contents = fileBase64
+        ? {
+            parts: [
+              {
+                inlineData: {
+                  mimeType: mimeType || 'application/pdf',
+                  data: fileBase64,
+                },
+              },
+              { text: promptText },
+            ],
+          }
+        : `${promptText}\n\nJob Description Source:\n${combinedText.slice(0, 10000)}`;
+
+      const { result: jdRes, modelUsed } = await withModelFailover(
+        'gemini-3.1-flash-lite',
+        'gemini-4-hydrogen',
+        (modelToUse) =>
+          ai.models.generateContent({
+            model: modelToUse,
+            contents,
+            config: {
+              thinkingConfig: {
+                thinkingLevel:
+                  modelToUse === 'gemini-3.1-flash-lite'
+                    ? ThinkingLevel.MINIMAL
+                    : ThinkingLevel.LOW,
+              },
+              ...(modelToUse === 'gemini-3.1-flash-lite' ? { maxOutputTokens: 1800 } : {}),
+              systemInstruction:
+                'Return strictly valid JSON matching the schema. Extract only factual requirements from the provided job description.',
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  jobTitle: { type: Type.STRING },
+                  companyName: { type: Type.STRING },
+                  mustHaveSkills: {
+                    type: Type.ARRAY,
+                    items: { type: Type.STRING },
+                  },
+                  keyResponsibilities: {
+                    type: Type.ARRAY,
+                    items: { type: Type.STRING },
+                  },
+                  focusSummary: { type: Type.STRING },
+                  extractedText: { type: Type.STRING },
+                },
+                required: [
+                  'jobTitle',
+                  'companyName',
+                  'mustHaveSkills',
+                  'keyResponsibilities',
+                  'focusSummary',
+                ],
+              },
+            },
+          })
+      );
+
+      const parsed = safeParseJsonServer<{
+        jobTitle?: string;
+        companyName?: string;
+        mustHaveSkills?: string[];
+        keyResponsibilities?: string[];
+        focusSummary?: string;
+        extractedText?: string;
+      }>(jdRes.text, {});
+
+      res.json({
+        jobDescription: {
+          jobTitle: parsed.jobTitle?.trim() || jobTitle?.trim() || 'Target Engineering Role',
+          companyName: parsed.companyName?.trim() || companyName?.trim() || '',
+          sourceUrl: resolvedUrl || undefined,
+          rawText:
+            (parsed.extractedText?.trim().length || 0) > 40
+              ? parsed.extractedText!.trim()
+              : combinedText,
+          mustHaveSkills: Array.isArray(parsed.mustHaveSkills)
+            ? parsed.mustHaveSkills.map(String).filter(Boolean).slice(0, 16)
+            : [],
+          keyResponsibilities: Array.isArray(parsed.keyResponsibilities)
+            ? parsed.keyResponsibilities.map(String).filter(Boolean).slice(0, 6)
+            : [],
+          focusSummary:
+            parsed.focusSummary?.trim() ||
+            'Emphasize production ownership, scalable systems impact, and concrete alignment with the listed stack.',
+        },
+        modelUsed,
+      });
+    } catch (err) {
+      const { status, message } = formatGeminiError(err);
+      res.status(status).json({ error: message });
+    }
+  });
+
   // 2. Automatic Question Detection from Rolling Audio Transcript (gemini-3.1-flash-lite)
   app.post('/api/interview/detect-question', async (req, res) => {
     try {
@@ -1026,6 +1165,7 @@ Rules:
                     ? ThinkingLevel.MINIMAL
                     : ThinkingLevel.LOW,
               },
+              ...(modelToUse === 'gemini-3.1-flash-lite' ? { maxOutputTokens: 120 } : {}),
               systemInstruction:
                 'Be conservative against filler chatter ("okay", "sounds good", "can you hear me?"). Only flag hasNewQuestion=true when a real interview question or technical prompt is clear and complete.',
               responseMimeType: 'application/json',
@@ -1038,7 +1178,8 @@ Rules:
                 },
               },
             },
-          })
+          }),
+        { attemptTimeoutMs: 5500 }
       );
 
       const parsed = safeParseJsonServer<{
@@ -1086,6 +1227,7 @@ function safeParseJsonServer<T>(raw: string | undefined, fallback: T): T {
         conversationContext = [],
         engagementType = 'interview',
         consultingBrief = null,
+        jobDescription = null,
       } = req.body as {
         question?: string;
         mode?: string;
@@ -1094,6 +1236,7 @@ function safeParseJsonServer<T>(raw: string | undefined, fallback: T): T {
         conversationContext?: string[];
         engagementType?: EngagementType;
         consultingBrief?: Partial<ConsultingBrief> | null;
+        jobDescription?: Partial<JobDescriptionProfile> | null;
       };
 
       if (!question || !question.trim()) {
@@ -1103,9 +1246,15 @@ function safeParseJsonServer<T>(raw: string | undefined, fallback: T): T {
 
       const ai = getAiClient();
       const resolvedCategory = resolveCoachingCategory(mode, question, engagementType);
-      const resumeBlock = buildResumeContextBlock(resume);
+      const resumeBlock = buildResumeContextBlock(resume, { compact: true });
       const consultingBlock =
-        engagementType === 'consulting' ? buildConsultingContextBlock(consultingBrief) : '';
+        engagementType === 'consulting'
+          ? buildConsultingContextBlock(consultingBrief, { compact: true })
+          : '';
+      const jdBlock =
+        engagementType !== 'consulting'
+          ? buildJobDescriptionContextBlock(jobDescription, { compact: true })
+          : '';
       const recentContext =
         conversationContext.length > 0
           ? `\nRecent context:\n${conversationContext.slice(-4).join('\n')}`
@@ -1126,12 +1275,14 @@ Target Category: ${resolvedCategory}
 Engagement Mode: ${isConsulting ? 'Paid Consulting / Expert Advisory Call' : 'Job Interview'}
 
 ${isConsulting ? 'Consultant Profile & Portfolio' : 'Candidate Resume & Imported Links Context'}:
-${resumeBlock}${consultingBlock ? `\n\nActive Consulting Call Brief:\n${consultingBlock}` : ''}${recentContext}
+${resumeBlock}${consultingBlock ? `\n\nActive Consulting Call Brief:\n${consultingBlock}` : ''}${
+        jdBlock ? `\n\nTarget Job Description:\n${jdBlock}` : ''
+      }${recentContext}
 
 ${
   isConsulting
     ? 'Speak as a confident, independent senior technical consultant advising a client/investor peer-to-peer. Provide objective market, pricing, latency/TCO, and architectural trade-offs strictly from public facts and general engineering experience without disclosing any confidential employer/client data.'
-    : "If the question asks about experience or projects not covered in the candidate's resume or imported GitHub/portfolio context, provide an accurate, senior-level conceptual/technical answer cleanly without fabricating fake personal experience."
+    : "If the question asks about experience or projects not covered in the candidate's resume or imported GitHub/portfolio context, provide an accurate, senior-level conceptual/technical answer cleanly without fabricating fake personal experience. Tailor terminology and priorities to the Target Job Description when provided."
 }
 
 Return a single compact JSON object with keys:
@@ -1165,7 +1316,8 @@ ${categoryInstructions}`;
                 'You are Kestrel, a low-latency interview teleprompter. Output ONLY valid, compact JSON matching the requested fields. Never loop or emit trailing whitespace.',
               responseMimeType: 'application/json',
             },
-          })
+          }),
+        { attemptTimeoutMs: deepThinking ? 26000 : 12000 }
       );
 
       const payload = safeParseJsonServer<Record<string, unknown>>(response.text, {
@@ -1197,6 +1349,7 @@ ${categoryInstructions}`;
       conversationContext = [],
       engagementType = 'interview',
       consultingBrief = null,
+      jobDescription = null,
     } = req.body as {
       question?: string;
       mode?: string;
@@ -1205,6 +1358,7 @@ ${categoryInstructions}`;
       conversationContext?: string[];
       engagementType?: EngagementType;
       consultingBrief?: Partial<ConsultingBrief> | null;
+      jobDescription?: Partial<JobDescriptionProfile> | null;
     };
 
     if (!question || !question.trim()) {
@@ -1215,6 +1369,8 @@ ${categoryInstructions}`;
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache');
     res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.setHeader('Content-Encoding', 'identity');
     res.flushHeaders?.();
 
     let clientClosed = false;
@@ -1223,6 +1379,18 @@ ${categoryInstructions}`;
         clientClosed = true;
       }
     });
+
+    // Immediate SSE comment flush + keepalive ping prevents reverse-proxy buffering or idle timeouts
+    if (!res.writableEnded) {
+      res.write(': connected\n\n');
+    }
+    const pingTimer = setInterval(() => {
+      if (clientClosed || res.writableEnded) {
+        clearInterval(pingTimer);
+        return;
+      }
+      res.write(': ping\n\n');
+    }, 4000);
 
     const sendEvent = (event: string, data: unknown) => {
       if (clientClosed || res.writableEnded) return;
@@ -1233,11 +1401,16 @@ ${categoryInstructions}`;
       const ai = getAiClient();
       const isConsulting = engagementType === 'consulting';
       const resolvedCategory = resolveCoachingCategory(mode, question, engagementType);
-      const resumeBlock = buildResumeContextBlock(resume);
-      const consultingBlock = isConsulting ? buildConsultingContextBlock(consultingBrief) : '';
+      const resumeBlock = buildResumeContextBlock(resume, { compact: true });
+      const consultingBlock = isConsulting
+        ? buildConsultingContextBlock(consultingBrief, { compact: true })
+        : '';
+      const jdBlock = !isConsulting
+        ? buildJobDescriptionContextBlock(jobDescription, { compact: true })
+        : '';
       const recentContext =
         conversationContext.length > 0
-          ? `\nRecent context:\n${conversationContext.slice(-4).join('\n')}`
+          ? `\nRecent context:\n${conversationContext.slice(-3).join('\n')}`
           : '';
 
       const primaryModel = deepThinking ? 'gemini-4-hydrogen' : 'gemini-3.1-flash-lite';
@@ -1247,15 +1420,16 @@ ${categoryInstructions}`;
 Category: ${resolvedCategory}
 Engagement Mode: ${isConsulting ? 'Consulting / Expert Advisory Call' : 'Job Interview'}
 ${isConsulting ? 'Consultant Background (Portfolio & GitHub)' : 'Candidate Context (Resume, GitHub & Portfolio)'}:
-${resumeBlock}${consultingBlock ? `\n\nActive Consulting Call Brief:\n${consultingBlock}` : ''}${recentContext}
+${resumeBlock}${consultingBlock ? `\n\nActive Consulting Call Brief:\n${consultingBlock}` : ''}${
+        jdBlock ? `\n\nTarget Job Description:\n${jdBlock}` : ''
+      }${recentContext}
 
 ${
   isConsulting
     ? 'Write ONLY the natural, peer-to-peer first-person spoken advisory response (85-125 words) for a live consulting teleprompter. Deliver objective architectural, market, vendor, and cost/latency trade-offs grounded in public facts and independent hands-on experience. Never fabricate non-public insider metrics. Start immediately with the direct answer—no preamble, no markdown, no bullet points.'
-    : "Write ONLY the natural, first-person spoken answer (85-120 words) that the candidate can read smoothly aloud on a teleprompter. Cite matching projects or skills from Candidate Context when directly relevant; if the question goes beyond the candidate's listed experience, answer cleanly with strong engineering principles without inventing fake personal projects. Start immediately with the direct answer—no preamble, no markdown, no bullet points."
+    : "Write ONLY the natural, first-person spoken answer (85-120 words) that the candidate can read smoothly aloud on a teleprompter. Cite matching projects or skills from Candidate Context and align framing to Target Job Description requirements when relevant; if the question goes beyond the candidate's listed experience, answer cleanly with strong engineering principles without inventing fake personal projects. Start immediately with the direct answer—no preamble, no markdown, no bullet points."
 }`;
 
-      // Fire structured enrichment (bullets + code/STAR/diagram) concurrently so it arrives right as you finish reading the opener
       const categoryInstructions =
         resolvedCategory === 'technical'
           ? `Include "codeSnippet": { "language": "typescript", "code": "...concise <20 lines...", "complexity": "Time: O(...) · Space: O(...)" }.`
@@ -1265,37 +1439,34 @@ ${
           ? `Include "architectureDiagram": { "title": "...", "nodes": [{ "id": "n1", "label": "...", "tier": "client|edge|service|async|data", "detail": "short" }], "edges": [{ "from": "n1", "to": "n2", "label": "short" }] } with 5 nodes and 4-5 edges.`
           : 'Do NOT include codeSnippet, starBreakdown, or architectureDiagram unless directly essential—just focus on crisp strategic advisory keyBullets and coachingTips.';
 
-      const metaPromise = withModelFailover(
-        'gemini-3.1-flash-lite',
-        'gemini-4-hydrogen',
-        (modelToUse) =>
-          ai.models.generateContent({
-            model: modelToUse,
-            contents: `Question: "${question}"\nCategory: ${resolvedCategory}\nMode: ${
-              isConsulting ? 'Consulting Advisory' : 'Job Interview'
-            }\nContext:\n${resumeBlock}${
-              consultingBlock ? `\n\nCall Brief:\n${consultingBlock}` : ''
-            }\n\nReturn compact JSON with:\n- "keyBullets": 3-4 short strings (<= 10 words each)\n- "coachingTips": 1-2 short strings\n${categoryInstructions}`,
-            config: {
-              thinkingConfig: {
-                thinkingLevel:
-                  modelToUse === 'gemini-3.1-flash-lite'
-                    ? ThinkingLevel.MINIMAL
-                    : ThinkingLevel.LOW,
-              },
-              ...(modelToUse === 'gemini-3.1-flash-lite' ? { maxOutputTokens: 900 } : {}),
-              systemInstruction:
-                'Return ONLY compact valid JSON with the requested cues and optional technical/STAR/diagram artifact.',
-              responseMimeType: 'application/json',
-            },
-          })
-      ).catch(() => null);
+      // Minimal ~150-token context for cues/diagrams
+      const miniMetaContext = [
+        resume?.targetRole ? `Role: ${resume.targetRole}` : '',
+        resume?.coreSkills?.length ? `Skills: ${resume.coreSkills.slice(0, 8).join(', ')}` : '',
+        resume?.projects?.length
+          ? `Projects: ${resume.projects
+              .slice(0, 3)
+              .map((p) => p.name)
+              .join(', ')}`
+          : '',
+        !isConsulting && jobDescription?.jobTitle
+          ? `Target JD: ${jobDescription.jobTitle}${
+              jobDescription.companyName ? ` @ ${jobDescription.companyName}` : ''
+            }`
+          : '',
+        isConsulting && consultingBrief?.targetCompanies
+          ? `Vendors: ${consultingBrief.targetCompanies}`
+          : '',
+      ]
+        .filter(Boolean)
+        .join(' | ');
 
-      const streamResult = await withModelFailover(
+      // Open stream AND pull first chunk inside bounded failover timeout so stalled primary fails over in ~9s instead of hanging 45s+
+      const streamSession = await withModelFailover(
         primaryModel,
         fallbackModel,
-        (modelToUse) =>
-          ai.models.generateContentStream({
+        async (modelToUse) => {
+          const stream = await ai.models.generateContentStream({
             model: modelToUse,
             contents: spokenPrompt,
             config: {
@@ -1304,18 +1475,65 @@ ${
                 : modelToUse === 'gemini-3.1-flash-lite'
                 ? {
                     thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
-                    maxOutputTokens: 320,
+                    maxOutputTokens: 300,
                   }
                 : { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }),
               systemInstruction: isConsulting
                 ? 'You are Kestrel, an ultra-low-latency live consulting teleprompter helping an independent Cloud/MLOps/AI consultant deliver authoritative, NDA-safe advisory responses aloud.'
                 : 'You are Kestrel, an ultra-low-latency live interview teleprompter. Speak in clean, conversational first-person prose ready to be read aloud immediately.',
             },
-          })
+          });
+          const iter = stream[Symbol.asyncIterator]();
+          const first = await iter.next();
+          return { iter, first };
+        },
+        { attemptTimeoutMs: deepThinking ? 20000 : 9000 }
       );
 
+      clearInterval(pingTimer);
+      if (clientClosed) {
+        if (!res.writableEnded) res.end();
+        return;
+      }
+
+      // Launch background metadata cues AFTER stream opens to prevent t=0 concurrent API throttling/stalls
+      const metaPromise = withModelFailover(
+        'gemini-3.1-flash-lite',
+        'gemini-4-hydrogen',
+        (modelToUse) =>
+          ai.models.generateContent({
+            model: modelToUse,
+            contents: `Question: "${question}"\nCategory: ${resolvedCategory}\nMode: ${
+              isConsulting ? 'Consulting Advisory' : 'Job Interview'
+            }\n${miniMetaContext ? `Profile: ${miniMetaContext}\n` : ''}\nReturn compact JSON with:\n- "keyBullets": 3-4 short strings (<= 10 words each)\n- "coachingTips": 1-2 short strings\n${categoryInstructions}`,
+            config: {
+              thinkingConfig: {
+                thinkingLevel:
+                  modelToUse === 'gemini-3.1-flash-lite'
+                    ? ThinkingLevel.MINIMAL
+                    : ThinkingLevel.LOW,
+              },
+              ...(modelToUse === 'gemini-3.1-flash-lite' ? { maxOutputTokens: 700 } : {}),
+              systemInstruction:
+                'Return ONLY compact valid JSON with the requested cues and optional technical/STAR/diagram artifact.',
+              responseMimeType: 'application/json',
+            },
+          }),
+        { attemptTimeoutMs: 7000 }
+      ).catch(() => null);
+
       let fullSpoken = '';
-      for await (const chunk of streamResult.result) {
+      if (!streamSession.result.first.done) {
+        const firstText = streamSession.result.first.value?.text || '';
+        if (firstText) {
+          fullSpoken += firstText;
+          sendEvent('chunk', { text: firstText });
+        }
+      }
+
+      for await (const chunk of {
+        [Symbol.asyncIterator]: () => streamSession.result.iter,
+      }) {
         if (clientClosed) break;
         const textPart = chunk.text || '';
         if (textPart) {
@@ -1329,7 +1547,20 @@ ${
         return;
       }
 
-      const metaRes = await metaPromise;
+      // Signal immediately that spoken words are complete so HUD never blocks waiting on background diagrams
+      sendEvent('spoken_done', {
+        question,
+        category: resolvedCategory,
+        spokenAnswer: fullSpoken.trim(),
+        modelUsed: streamSession.modelUsed,
+        deepThinking,
+      });
+
+      // Bound background enrichment wait to max 3s after spoken stream completes
+      const metaRes = await Promise.race([
+        metaPromise,
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 3000)),
+      ]);
       const metaJson = metaRes
         ? safeParseJsonServer<Record<string, unknown>>(metaRes.result.text, {})
         : {};
@@ -1341,11 +1572,12 @@ ${
           category: resolvedCategory,
           spokenAnswer: fullSpoken.trim(),
         },
-        modelUsed: streamResult.modelUsed,
+        modelUsed: streamSession.modelUsed,
         deepThinking,
       });
       if (!res.writableEnded) res.end();
     } catch (err) {
+      clearInterval(pingTimer);
       const { message } = formatGeminiError(err);
       sendEvent('error', { error: message });
       if (!res.writableEnded) res.end();
@@ -1408,6 +1640,7 @@ ${
         deepThinking = false,
         engagementType = 'interview',
         consultingBrief = null,
+        jobDescription = null,
       } = req.body as {
         history?: Array<{ role: 'user' | 'assistant'; text: string }>;
         message?: string;
@@ -1415,6 +1648,7 @@ ${
         deepThinking?: boolean;
         engagementType?: EngagementType;
         consultingBrief?: Partial<ConsultingBrief> | null;
+        jobDescription?: Partial<JobDescriptionProfile> | null;
       };
 
       if (!message || !message.trim()) {
@@ -1428,6 +1662,7 @@ ${
       const fallbackModel = deepThinking ? 'gemini-3.1-flash-lite' : 'gemini-4-hydrogen';
       const resumeBlock = buildResumeContextBlock(resume);
       const consultingBlock = isConsulting ? buildConsultingContextBlock(consultingBrief) : '';
+      const jdBlock = !isConsulting ? buildJobDescriptionContextBlock(jobDescription) : '';
 
       const chatHistory = history.slice(-14).map((m) => ({
         role: m.role === 'assistant' ? 'model' : 'user',
@@ -1451,11 +1686,16 @@ ${
                 ? `You are Kestrel, an elite technical consulting & expert-network advisor grounded in the consultant's profile and active call brief.\n\nConsultant Profile:\n${resumeBlock}${
                     consultingBlock ? `\n\nActive Call Brief:\n${consultingBlock}` : ''
                   }\n\nProvide crisp, high-signal advisory preparation: rate calibration, client outreach replies, vendor/market comparisons, architecture trade-offs, and non-confidentiality boundaries.`
-                : `You are Kestrel, an elite personal interview coach grounded in the candidate's resume.\n\n${resumeBlock}\n\nProvide clear, tactical, high-signal advice for technical coding, behavioral STAR framing, and system design trade-offs. Keep formatting crisp with concrete code or numbered steps when useful.`,
+                : `You are Kestrel, an elite personal interview coach grounded in the candidate's resume${
+                    jdBlock ? ' and target job description' : ''
+                  }.\n\n${resumeBlock}${
+                    jdBlock ? `\n\nTarget Job Description:\n${jdBlock}` : ''
+                  }\n\nProvide clear, tactical, high-signal advice for technical coding, behavioral STAR framing, and system design trade-offs aligned with the target role. Keep formatting crisp with concrete code or numbered steps when useful.`,
             },
           });
           return chat.sendMessage({ message });
-        }
+        },
+        { attemptTimeoutMs: deepThinking ? 32000 : 14000 }
       );
 
       res.json({

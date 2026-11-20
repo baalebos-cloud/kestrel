@@ -1,12 +1,19 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Mic, MicOff, RotateCcw, Send, Sparkles, Trash2 } from 'lucide-react';
-import type { ChatMessage, ConsultingBrief, EngagementType, ResumeProfile } from '../types';
+import type {
+  ChatMessage,
+  ConsultingBrief,
+  EngagementType,
+  JobDescriptionProfile,
+  ResumeProfile,
+} from '../types';
 import { useLiveVoiceCoach } from '../hooks/useAudioPipeline';
 
 interface CoachingChatPanelProps {
   messages: ChatMessage[];
   onUpdateMessages: (next: ChatMessage[]) => void;
   resume: ResumeProfile | null;
+  jobDescription: JobDescriptionProfile | null;
   consultingBrief: ConsultingBrief | null;
   engagementType: EngagementType;
   isOnline: boolean;
@@ -39,6 +46,7 @@ export const CoachingChatPanel: React.FC<CoachingChatPanelProps> = ({
   messages,
   onUpdateMessages,
   resume,
+  jobDescription,
   consultingBrief,
   engagementType,
   isOnline,
@@ -116,6 +124,7 @@ export const CoachingChatPanel: React.FC<CoachingChatPanelProps> = ({
           history: priorHistory.map((m) => ({ role: m.role, text: m.text })),
           message: trimmed,
           resume,
+          jobDescription,
           engagementType,
           consultingBrief,
           deepThinking,
@@ -284,6 +293,10 @@ export const CoachingChatPanel: React.FC<CoachingChatPanelProps> = ({
             <p className="mt-1 text-xs text-slate-400">
               {engagementType === 'consulting'
                 ? 'Grounded in your profile, imported links, and active Consulting Call Brief.'
+                : jobDescription
+                ? `Grounded in your resume and tailored to ${jobDescription.jobTitle}${
+                    jobDescription.companyName ? ` @ ${jobDescription.companyName}` : ''
+                  }.`
                 : 'Your conversation history stays persisted locally and uses your uploaded resume.'}
             </p>
             <div className="mt-5 flex flex-wrap justify-center gap-2">
@@ -294,6 +307,14 @@ export const CoachingChatPanel: React.FC<CoachingChatPanelProps> = ({
                     } strictly from public capabilities & trade-offs`,
                     'Review my hourly consulting rate and expert-network reply strategy',
                     'What deep technical follow-ups should I anticipate on inference latency & GPU economics?',
+                  ]
+                : jobDescription
+                ? [
+                    `Tailor my top projects to ${jobDescription.jobTitle}${
+                      jobDescription.companyName ? ` at ${jobDescription.companyName}` : ''
+                    }`,
+                    'Ask me 3 sharp technical questions targeting the gaps in this job description',
+                    'Refine my 60-second STAR story to align with these role expectations',
                   ]
                 : [
                     'Drill me on system design bottlenecks for my top project',
