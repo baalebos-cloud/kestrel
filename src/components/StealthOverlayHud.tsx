@@ -10,7 +10,7 @@ import {
   SlidersHorizontal,
   Sparkles,
 } from 'lucide-react';
-import type { CoachingAnswer, OverlaySettings } from '../types';
+import type { CoachingAnswer, EngagementType, OverlaySettings } from '../types';
 import { ArchitectureDiagramView } from './ArchitectureDiagramView';
 
 interface StealthOverlayHudProps {
@@ -21,6 +21,7 @@ interface StealthOverlayHudProps {
   isListening?: boolean;
   liveTranscriptPreview?: string;
   settings: OverlaySettings;
+  engagementType?: EngagementType;
   onUpdateSettings: (patch: Partial<OverlaySettings>) => void;
   onEscalateDeepThinking: (question: string) => void;
 }
@@ -33,6 +34,7 @@ export const StealthOverlayHud: React.FC<StealthOverlayHudProps> = ({
   isListening = false,
   liveTranscriptPreview = '',
   settings,
+  engagementType = 'interview',
   onUpdateSettings,
   onEscalateDeepThinking,
 }) => {
@@ -314,12 +316,18 @@ export const StealthOverlayHud: React.FC<StealthOverlayHudProps> = ({
               <div className="py-6 text-center">
                 <p className="text-sm font-medium text-slate-200">
                   {isListening
-                    ? 'Listening automatically for interviewer questions...'
+                    ? engagementType === 'consulting'
+                      ? 'Listening automatically for client questions...'
+                      : 'Listening automatically for interviewer questions...'
+                    : engagementType === 'consulting'
+                    ? 'Ready for live client call audio or advisory question prompt'
                     : 'Ready for live interviewer audio or manual question prompt'}
                 </p>
                 <p className="mt-1 text-xs text-slate-400">
                   {isListening && liveTranscriptPreview.trim()
                     ? `Hearing: "${liveTranscriptPreview.trim()}"`
+                    : engagementType === 'consulting'
+                    ? 'Client questions appear here first, followed automatically by NDA-safe advisory talking points.'
                     : 'Once a question is heard, it appears here first, followed automatically by your professional read-aloud answer.'}
                 </p>
               </div>
@@ -357,7 +365,7 @@ export const StealthOverlayHud: React.FC<StealthOverlayHudProps> = ({
               {isGenerating && !streamingText.trim() && (
                 <div className="space-y-2.5 pt-1" aria-live="polite">
                   <p className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
-                    Professional Answer
+                    {engagementType === 'consulting' ? 'Advisory Guidance' : 'Professional Answer'}
                   </p>
                   <div className="h-4 w-2/3 animate-pulse rounded bg-slate-800" />
                   <div className="h-4 w-full animate-pulse rounded bg-slate-800" />
@@ -368,7 +376,7 @@ export const StealthOverlayHud: React.FC<StealthOverlayHudProps> = ({
               {isGenerating && streamingText.trim() && (
                 <div className="space-y-2 pt-1" aria-live="polite">
                   <p className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
-                    Professional Answer
+                    {engagementType === 'consulting' ? 'Advisory Guidance' : 'Professional Answer'}
                   </p>
                   <div
                     style={{ fontSize: `${settings.fontSize}px` }}
@@ -378,7 +386,7 @@ export const StealthOverlayHud: React.FC<StealthOverlayHudProps> = ({
                     <span className="ml-1 inline-block h-4 w-1.5 align-middle bg-sky-400 animate-pulse" />
                   </div>
                   <p className="text-[11px] text-slate-400">
-                    Loading key anchor cues and code/diagram details...
+                    Loading key anchor cues and supporting details...
                   </p>
                 </div>
               )}
@@ -387,7 +395,7 @@ export const StealthOverlayHud: React.FC<StealthOverlayHudProps> = ({
                 <>
                   <div className="space-y-2 pt-1">
                     <p className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
-                      Professional Answer
+                      {engagementType === 'consulting' ? 'Advisory Guidance' : 'Professional Answer'}
                     </p>
                     <div
                       style={{ fontSize: `${settings.fontSize}px` }}

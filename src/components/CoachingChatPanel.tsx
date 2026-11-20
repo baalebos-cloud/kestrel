@@ -1,12 +1,14 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Mic, MicOff, RotateCcw, Send, Sparkles, Trash2 } from 'lucide-react';
-import type { ChatMessage, ResumeProfile } from '../types';
+import type { ChatMessage, ConsultingBrief, EngagementType, ResumeProfile } from '../types';
 import { useLiveVoiceCoach } from '../hooks/useAudioPipeline';
 
 interface CoachingChatPanelProps {
   messages: ChatMessage[];
   onUpdateMessages: (next: ChatMessage[]) => void;
   resume: ResumeProfile | null;
+  consultingBrief: ConsultingBrief | null;
+  engagementType: EngagementType;
   isOnline: boolean;
 }
 
@@ -37,6 +39,8 @@ export const CoachingChatPanel: React.FC<CoachingChatPanelProps> = ({
   messages,
   onUpdateMessages,
   resume,
+  consultingBrief,
+  engagementType,
   isOnline,
 }) => {
   const [input, setInput] = useState('');
@@ -112,6 +116,8 @@ export const CoachingChatPanel: React.FC<CoachingChatPanelProps> = ({
           history: priorHistory.map((m) => ({ role: m.role, text: m.text })),
           message: trimmed,
           resume,
+          engagementType,
+          consultingBrief,
           deepThinking,
         }),
       });
@@ -173,10 +179,14 @@ export const CoachingChatPanel: React.FC<CoachingChatPanelProps> = ({
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 px-4 py-3">
         <div>
           <h2 className="font-display text-base font-semibold text-white">
-            Multi-Turn Interview Coach & Voice Practice
+            {engagementType === 'consulting'
+              ? 'Consulting Strategy Coach & Call Prep'
+              : 'Multi-Turn Interview Coach & Voice Practice'}
           </h2>
           <p className="text-xs text-slate-400">
-            Rehearse follow-ups, refine STAR stories, or start a live voice mock session.
+            {engagementType === 'consulting'
+              ? 'Calibrate hourly rates, draft client replies, or stress-test market & architecture viewpoints.'
+              : 'Rehearse follow-ups, refine STAR stories, or start a live voice mock session.'}
           </p>
         </div>
 
@@ -267,17 +277,30 @@ export const CoachingChatPanel: React.FC<CoachingChatPanelProps> = ({
         {messages.length === 0 && (
           <div className="mx-auto max-w-lg py-10 text-center">
             <p className="text-sm font-medium text-slate-200">
-              Ask for deeper code walkthroughs, architecture trade-offs, or STAR polishing
+              {engagementType === 'consulting'
+                ? 'Prepare advisory talking points, rate positioning, and vendor comparisons'
+                : 'Ask for deeper code walkthroughs, architecture trade-offs, or STAR polishing'}
             </p>
             <p className="mt-1 text-xs text-slate-400">
-              Your conversation history stays persisted locally and uses your uploaded resume.
+              {engagementType === 'consulting'
+                ? 'Grounded in your profile, imported links, and active Consulting Call Brief.'
+                : 'Your conversation history stays persisted locally and uses your uploaded resume.'}
             </p>
             <div className="mt-5 flex flex-wrap justify-center gap-2">
-              {[
-                'Drill me on system design bottlenecks for my top project',
-                'Rewrite my conflict story in crisp 60-second STAR format',
-                'Give me 3 likely follow-ups to designing a distributed cache',
-              ].map((prompt) => (
+              {(engagementType === 'consulting'
+                ? [
+                    `Compare ${
+                      consultingBrief?.targetCompanies || 'Prime Intellect, Applied Compute, and Tinker'
+                    } strictly from public capabilities & trade-offs`,
+                    'Review my hourly consulting rate and expert-network reply strategy',
+                    'What deep technical follow-ups should I anticipate on inference latency & GPU economics?',
+                  ]
+                : [
+                    'Drill me on system design bottlenecks for my top project',
+                    'Rewrite my conflict story in crisp 60-second STAR format',
+                    'Give me 3 likely follow-ups to designing a distributed cache',
+                  ]
+              ).map((prompt) => (
                 <button
                   key={prompt}
                   type="button"

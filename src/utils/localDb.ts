@@ -1,4 +1,10 @@
-import type { ChatMessage, OverlaySettings, ResumeProfile, SavedSession } from '../types';
+import type {
+  ChatMessage,
+  ConsultingBrief,
+  OverlaySettings,
+  ResumeProfile,
+  SavedSession,
+} from '../types';
 
 const DB_NAME = 'kestrel_interview_vault_v1';
 const DB_VERSION = 1;
@@ -6,6 +12,7 @@ const STORE_KV = 'kv_store';
 
 const KEYS = {
   RESUME: 'resume_profile',
+  CONSULTING_BRIEF: 'consulting_brief',
   SESSIONS: 'saved_sessions',
   CHAT: 'coach_chat_history',
   SETTINGS: 'overlay_settings',
@@ -19,6 +26,7 @@ export const DEFAULT_OVERLAY_SETTINGS: OverlaySettings = {
   compactHeader: false,
   autoDetectQuestions: true,
   deepThinkingDefault: false,
+  engagementType: 'interview',
 };
 
 export const SAMPLE_RESUME_PROFILE: ResumeProfile = {
@@ -171,6 +179,14 @@ export async function loadResumeProfile(): Promise<ResumeProfile | null> {
 
 export async function saveResumeProfile(profile: ResumeProfile | null): Promise<void> {
   await kvSet(KEYS.RESUME, profile);
+}
+
+export async function loadConsultingBrief(): Promise<ConsultingBrief | null> {
+  return kvGet<ConsultingBrief>(KEYS.CONSULTING_BRIEF);
+}
+
+export async function saveConsultingBrief(brief: ConsultingBrief | null): Promise<void> {
+  await kvSet(KEYS.CONSULTING_BRIEF, brief);
 }
 
 export async function loadSavedSessions(): Promise<SavedSession[]> {

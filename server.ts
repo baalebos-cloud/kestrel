@@ -19,6 +19,11 @@ import {
   parseUrlList,
   type ImportedSourceStatus,
 } from './src/utils/linkImporter.ts';
+import {
+  buildConsultingContextBlock,
+  resolveCoachingCategory,
+} from './src/utils/consultingPrep.ts';
+import type { ConsultingBrief, EngagementType } from './src/types.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -874,6 +879,123 @@ async function createApp() {
     }
   });
 
+  // 1c. Consulting Call Brief & Rate Prep Synthesizer
+  app.post('/api/consulting/prep', async (req, res) => {
+    try {
+      const { rawBrief, clientTopic, targetCompanies, hourlyRate, resume } = req.body as {
+        rawBrief?: string;
+        clientTopic?: string;
+        targetCompanies?: string;
+        hourlyRate?: string;
+        resume?: ResumePayload | null;
+      };
+
+      if (!rawBrief?.trim() && !clientTopic?.trim() && !targetCompanies?.trim()) {
+        res.status(400).json({
+          error: 'Paste the client email/brief or enter target companies/topics first.',
+        });
+        return;
+      }
+
+      const ai = getAiClient();
+      const resumeBlock = buildResumeContextBlock(resume);
+      const briefInput = [
+        clientTopic?.trim() ? `Client Topic: ${clientTopic.trim()}` : '',
+        targetCompanies?.trim() ? `Target Companies: ${targetCompanies.trim()}` : '',
+        hourlyRate?.trim() ? `User's Entered Hourly Rate: ${hourlyRate.trim()}` : '',
+        rawBrief?.trim() ? `Email / Engagement Brief:\n${rawBrief.trim().slice(0, 6000)}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      const { result: prepRes, modelUsed } = await withModelFailover(
+        'gemini-3.1-flash-lite',
+        'gemini-4-hydrogen',
+        (modelToUse) =>
+          ai.models.generateContent({
+            model: modelToUse,
+            contents: `Prepare a consulting call brief, hourly rate guidance, key advisory talking points, and a concise client/expert-network reply email.
+
+Consultant Profile:
+${resumeBlock}
+
+Engagement Request:
+${briefInput}
+
+Rules:
+- Strictly reinforce non-confidentiality: rely only on public knowledge, open benchmarks, and independent consulting/OSS experience.
+- If the user's rate is blank, suggest a competitive USD hourly benchmark range suitable for technical cloud/MLOps/AI consulting. If a rate was provided, comment briefly on positioning it cleanly.
+- Make "replyDraft" polite, concise, direct, confirming non-confidentiality, stating availability for a 5-10 min scoping chat, and addressing hourly rate professionally.`,
+            config: {
+              thinkingConfig: {
+                thinkingLevel:
+                  modelToUse === 'gemini-3.1-flash-lite'
+                    ? ThinkingLevel.MINIMAL
+                    : ThinkingLevel.LOW,
+              },
+              ...(modelToUse === 'gemini-3.1-flash-lite' ? { maxOutputTokens: 1600 } : {}),
+              systemInstruction:
+                'Return strictly valid, compact JSON matching the schema for expert-network and technical consulting call preparation.',
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  clientTopic: { type: Type.STRING },
+                  targetCompanies: { type: Type.STRING },
+                  recommendedRateRange: { type: Type.STRING },
+                  advisorSummary: { type: Type.STRING },
+                  prepTalkingPoints: {
+                    type: Type.ARRAY,
+                    items: { type: Type.STRING },
+                  },
+                  replyDraft: { type: Type.STRING },
+                },
+                required: [
+                  'clientTopic',
+                  'targetCompanies',
+                  'recommendedRateRange',
+                  'advisorSummary',
+                  'prepTalkingPoints',
+                  'replyDraft',
+                ],
+              },
+            },
+          })
+      );
+
+      const parsed = safeParseJsonServer<{
+        clientTopic?: string;
+        targetCompanies?: string;
+        recommendedRateRange?: string;
+        advisorSummary?: string;
+        prepTalkingPoints?: string[];
+        replyDraft?: string;
+      }>(prepRes.text, {});
+
+      res.json({
+        prep: {
+          clientTopic: parsed.clientTopic?.trim() || clientTopic?.trim() || 'Technical Advisory Call',
+          targetCompanies: parsed.targetCompanies?.trim() || targetCompanies?.trim() || '',
+          recommendedRateRange:
+            parsed.recommendedRateRange?.trim() ||
+            hourlyRate?.trim() ||
+            '$250–$400/hr (expert network benchmark for Cloud/MLOps specialists)',
+          advisorSummary:
+            parsed.advisorSummary?.trim() ||
+            'Independent technical perspective grounded in cloud, DevOps, and AI infrastructure architecture.',
+          prepTalkingPoints: Array.isArray(parsed.prepTalkingPoints)
+            ? parsed.prepTalkingPoints.map(String).filter(Boolean).slice(0, 6)
+            : [],
+          replyDraft: parsed.replyDraft?.trim() || '',
+        },
+        modelUsed,
+      });
+    } catch (err) {
+      const { status, message } = formatGeminiError(err);
+      res.status(status).json({ error: message });
+    }
+  });
+
   // 2. Automatic Question Detection from Rolling Audio Transcript (gemini-3.1-flash-lite)
   app.post('/api/interview/detect-question', async (req, res) => {
     try {
@@ -948,28 +1070,11 @@ function safeParseJsonServer<T>(raw: string | undefined, fallback: T): T {
         return fallback;
       }
     }
-    return fallback;
   }
+  return fallback;
 }
 
-function getPreferredCategory(mode: string, question: string): string {
-  if (mode === 'technical' || mode === 'behavioral' || mode === 'system_design') {
-    return mode;
-  }
-  const q = question.toLowerCase();
-  if (/\b(tell me about|conflict|mistake|challenge|leadership|stakeholder|disagree)\b/.test(q)) {
-    return 'behavioral';
-  }
-  if (/\b(implement|write a function|leetcode|o\(1\)|o\(n|lru cache|binary tree|algorithm)\b/.test(q)) {
-    return 'technical';
-  }
-  if (/\b(design|architect|scale|rate limiter|distributed|throughput|latency|system)\b/.test(q)) {
-    return 'system_design';
-  }
-  return 'technical';
-}
-
-  // 3. Real-Time Interview Answer Generation
+  // 3. Real-Time Interview & Consulting Answer Generation
   // Low-latency mode uses gemini-3.1-flash-lite; Deep Thinking mode uses gemini-4-hydrogen with ThinkingLevel.HIGH (no maxOutputTokens)
   app.post('/api/interview/answer', async (req, res) => {
     try {
@@ -979,12 +1084,16 @@ function getPreferredCategory(mode: string, question: string): string {
         resume,
         deepThinking = false,
         conversationContext = [],
+        engagementType = 'interview',
+        consultingBrief = null,
       } = req.body as {
         question?: string;
         mode?: string;
         resume?: ResumePayload | null;
         deepThinking?: boolean;
         conversationContext?: string[];
+        engagementType?: EngagementType;
+        consultingBrief?: Partial<ConsultingBrief> | null;
       };
 
       if (!question || !question.trim()) {
@@ -993,9 +1102,10 @@ function getPreferredCategory(mode: string, question: string): string {
       }
 
       const ai = getAiClient();
-      const model = deepThinking ? 'gemini-4-hydrogen' : 'gemini-3.1-flash-lite';
-      const resolvedCategory = getPreferredCategory(mode, question);
+      const resolvedCategory = resolveCoachingCategory(mode, question, engagementType);
       const resumeBlock = buildResumeContextBlock(resume);
+      const consultingBlock =
+        engagementType === 'consulting' ? buildConsultingContextBlock(consultingBrief) : '';
       const recentContext =
         conversationContext.length > 0
           ? `\nRecent context:\n${conversationContext.slice(-4).join('\n')}`
@@ -1006,15 +1116,23 @@ function getPreferredCategory(mode: string, question: string): string {
           ? `Include "codeSnippet": { "language": "typescript", "code": "...concise <20 lines...", "complexity": "Time: O(...) · Space: O(...)" }.`
           : resolvedCategory === 'behavioral'
           ? `Include "starBreakdown": { "situation": "...", "task": "...", "action": "...", "result": "..." } referencing the candidate resume.`
-          : `Include "architectureDiagram": { "title": "...", "nodes": [{ "id": "n1", "label": "...", "tier": "client|edge|service|async|data", "detail": "short" }], "edges": [{ "from": "n1", "to": "n2", "label": "short" }] } with 5 nodes and 4-5 edges.`;
+          : resolvedCategory === 'system_design'
+          ? `Include "architectureDiagram": { "title": "...", "nodes": [{ "id": "n1", "label": "...", "tier": "client|edge|service|async|data", "detail": "short" }], "edges": [{ "from": "n1", "to": "n2", "label": "short" }] } with 5 nodes and 4-5 edges.`
+          : 'Focus on crisp strategic, vendor-comparison, or economic trade-offs (no codeSnippet or starBreakdown needed).';
 
-      const promptText = `Interviewer Question: "${question}"
+      const isConsulting = engagementType === 'consulting';
+      const promptText = `${isConsulting ? 'Client / Analyst Question' : 'Interviewer Question'}: "${question}"
 Target Category: ${resolvedCategory}
+Engagement Mode: ${isConsulting ? 'Paid Consulting / Expert Advisory Call' : 'Job Interview'}
 
-Candidate Resume & Imported Links Context:
-${resumeBlock}${recentContext}
+${isConsulting ? 'Consultant Profile & Portfolio' : 'Candidate Resume & Imported Links Context'}:
+${resumeBlock}${consultingBlock ? `\n\nActive Consulting Call Brief:\n${consultingBlock}` : ''}${recentContext}
 
-If the question asks about experience or projects not covered in the candidate's resume or imported GitHub/portfolio context, provide an accurate, senior-level conceptual/technical answer cleanly without fabricating fake personal experience.
+${
+  isConsulting
+    ? 'Speak as a confident, independent senior technical consultant advising a client/investor peer-to-peer. Provide objective market, pricing, latency/TCO, and architectural trade-offs strictly from public facts and general engineering experience without disclosing any confidential employer/client data.'
+    : "If the question asks about experience or projects not covered in the candidate's resume or imported GitHub/portfolio context, provide an accurate, senior-level conceptual/technical answer cleanly without fabricating fake personal experience."
+}
 
 Return a single compact JSON object with keys:
 - "question": string
@@ -1077,12 +1195,16 @@ ${categoryInstructions}`;
       resume,
       deepThinking = false,
       conversationContext = [],
+      engagementType = 'interview',
+      consultingBrief = null,
     } = req.body as {
       question?: string;
       mode?: string;
       resume?: ResumePayload | null;
       deepThinking?: boolean;
       conversationContext?: string[];
+      engagementType?: EngagementType;
+      consultingBrief?: Partial<ConsultingBrief> | null;
     };
 
     if (!question || !question.trim()) {
@@ -1109,8 +1231,10 @@ ${categoryInstructions}`;
 
     try {
       const ai = getAiClient();
-      const resolvedCategory = getPreferredCategory(mode, question);
+      const isConsulting = engagementType === 'consulting';
+      const resolvedCategory = resolveCoachingCategory(mode, question, engagementType);
       const resumeBlock = buildResumeContextBlock(resume);
+      const consultingBlock = isConsulting ? buildConsultingContextBlock(consultingBrief) : '';
       const recentContext =
         conversationContext.length > 0
           ? `\nRecent context:\n${conversationContext.slice(-4).join('\n')}`
@@ -1119,12 +1243,17 @@ ${categoryInstructions}`;
       const primaryModel = deepThinking ? 'gemini-4-hydrogen' : 'gemini-3.1-flash-lite';
       const fallbackModel = deepThinking ? 'gemini-3.1-flash-lite' : 'gemini-4-hydrogen';
 
-      const spokenPrompt = `Interviewer Question: "${question}"
+      const spokenPrompt = `${isConsulting ? 'Client / Analyst Question' : 'Interviewer Question'}: "${question}"
 Category: ${resolvedCategory}
-Candidate Context (Resume, GitHub & Portfolio):
-${resumeBlock}${recentContext}
+Engagement Mode: ${isConsulting ? 'Consulting / Expert Advisory Call' : 'Job Interview'}
+${isConsulting ? 'Consultant Background (Portfolio & GitHub)' : 'Candidate Context (Resume, GitHub & Portfolio)'}:
+${resumeBlock}${consultingBlock ? `\n\nActive Consulting Call Brief:\n${consultingBlock}` : ''}${recentContext}
 
-Write ONLY the natural, first-person spoken answer (85-120 words) that the candidate can read smoothly aloud on a teleprompter. Cite matching projects or skills from Candidate Context when directly relevant; if the question goes beyond the candidate's listed experience, answer cleanly with strong engineering principles without inventing fake personal projects. Start immediately with the direct answer—no preamble, no markdown, no bullet points.`;
+${
+  isConsulting
+    ? 'Write ONLY the natural, peer-to-peer first-person spoken advisory response (85-125 words) for a live consulting teleprompter. Deliver objective architectural, market, vendor, and cost/latency trade-offs grounded in public facts and independent hands-on experience. Never fabricate non-public insider metrics. Start immediately with the direct answer—no preamble, no markdown, no bullet points.'
+    : "Write ONLY the natural, first-person spoken answer (85-120 words) that the candidate can read smoothly aloud on a teleprompter. Cite matching projects or skills from Candidate Context when directly relevant; if the question goes beyond the candidate's listed experience, answer cleanly with strong engineering principles without inventing fake personal projects. Start immediately with the direct answer—no preamble, no markdown, no bullet points."
+}`;
 
       // Fire structured enrichment (bullets + code/STAR/diagram) concurrently so it arrives right as you finish reading the opener
       const categoryInstructions =
@@ -1132,7 +1261,9 @@ Write ONLY the natural, first-person spoken answer (85-120 words) that the candi
           ? `Include "codeSnippet": { "language": "typescript", "code": "...concise <20 lines...", "complexity": "Time: O(...) · Space: O(...)" }.`
           : resolvedCategory === 'behavioral'
           ? `Include "starBreakdown": { "situation": "...", "task": "...", "action": "...", "result": "..." } referencing the candidate resume.`
-          : `Include "architectureDiagram": { "title": "...", "nodes": [{ "id": "n1", "label": "...", "tier": "client|edge|service|async|data", "detail": "short" }], "edges": [{ "from": "n1", "to": "n2", "label": "short" }] } with 5 nodes and 4-5 edges.`;
+          : resolvedCategory === 'system_design'
+          ? `Include "architectureDiagram": { "title": "...", "nodes": [{ "id": "n1", "label": "...", "tier": "client|edge|service|async|data", "detail": "short" }], "edges": [{ "from": "n1", "to": "n2", "label": "short" }] } with 5 nodes and 4-5 edges.`
+          : 'Do NOT include codeSnippet, starBreakdown, or architectureDiagram unless directly essential—just focus on crisp strategic advisory keyBullets and coachingTips.';
 
       const metaPromise = withModelFailover(
         'gemini-3.1-flash-lite',
@@ -1140,7 +1271,11 @@ Write ONLY the natural, first-person spoken answer (85-120 words) that the candi
         (modelToUse) =>
           ai.models.generateContent({
             model: modelToUse,
-            contents: `Question: "${question}"\nCategory: ${resolvedCategory}\nResume:\n${resumeBlock}\n\nReturn compact JSON with:\n- "keyBullets": 3-4 short strings (<= 10 words each)\n- "coachingTips": 1-2 short strings\n${categoryInstructions}`,
+            contents: `Question: "${question}"\nCategory: ${resolvedCategory}\nMode: ${
+              isConsulting ? 'Consulting Advisory' : 'Job Interview'
+            }\nContext:\n${resumeBlock}${
+              consultingBlock ? `\n\nCall Brief:\n${consultingBlock}` : ''
+            }\n\nReturn compact JSON with:\n- "keyBullets": 3-4 short strings (<= 10 words each)\n- "coachingTips": 1-2 short strings\n${categoryInstructions}`,
             config: {
               thinkingConfig: {
                 thinkingLevel:
@@ -1150,7 +1285,7 @@ Write ONLY the natural, first-person spoken answer (85-120 words) that the candi
               },
               ...(modelToUse === 'gemini-3.1-flash-lite' ? { maxOutputTokens: 900 } : {}),
               systemInstruction:
-                'Return ONLY compact valid JSON with the requested cues and technical/STAR/diagram artifact.',
+                'Return ONLY compact valid JSON with the requested cues and optional technical/STAR/diagram artifact.',
               responseMimeType: 'application/json',
             },
           })
@@ -1172,8 +1307,9 @@ Write ONLY the natural, first-person spoken answer (85-120 words) that the candi
                     maxOutputTokens: 320,
                   }
                 : { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }),
-              systemInstruction:
-                'You are Kestrel, an ultra-low-latency live interview teleprompter. Speak in clean, conversational first-person prose ready to be read aloud immediately.',
+              systemInstruction: isConsulting
+                ? 'You are Kestrel, an ultra-low-latency live consulting teleprompter helping an independent Cloud/MLOps/AI consultant deliver authoritative, NDA-safe advisory responses aloud.'
+                : 'You are Kestrel, an ultra-low-latency live interview teleprompter. Speak in clean, conversational first-person prose ready to be read aloud immediately.',
             },
           })
       );
@@ -1262,7 +1398,7 @@ Write ONLY the natural, first-person spoken answer (85-120 words) that the candi
     }
   });
 
-  // 5. Multi-Turn Interview Coaching Chat (gemini-4-hydrogen / gemini-3.1-flash-lite with automatic failover)
+  // 5. Multi-Turn Interview & Consulting Coaching Chat
   app.post('/api/interview/chat', async (req, res) => {
     try {
       const {
@@ -1270,11 +1406,15 @@ Write ONLY the natural, first-person spoken answer (85-120 words) that the candi
         message,
         resume,
         deepThinking = false,
+        engagementType = 'interview',
+        consultingBrief = null,
       } = req.body as {
         history?: Array<{ role: 'user' | 'assistant'; text: string }>;
         message?: string;
         resume?: ResumePayload | null;
         deepThinking?: boolean;
+        engagementType?: EngagementType;
+        consultingBrief?: Partial<ConsultingBrief> | null;
       };
 
       if (!message || !message.trim()) {
@@ -1283,9 +1423,11 @@ Write ONLY the natural, first-person spoken answer (85-120 words) that the candi
       }
 
       const ai = getAiClient();
+      const isConsulting = engagementType === 'consulting';
       const primaryModel = deepThinking ? 'gemini-4-hydrogen' : 'gemini-3.1-flash-lite';
       const fallbackModel = deepThinking ? 'gemini-3.1-flash-lite' : 'gemini-4-hydrogen';
       const resumeBlock = buildResumeContextBlock(resume);
+      const consultingBlock = isConsulting ? buildConsultingContextBlock(consultingBrief) : '';
 
       const chatHistory = history.slice(-14).map((m) => ({
         role: m.role === 'assistant' ? 'model' : 'user',
@@ -1305,7 +1447,11 @@ Write ONLY the natural, first-person spoken answer (85-120 words) that the candi
                 : modelToUse === 'gemini-3.1-flash-lite'
                 ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } }
                 : { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }),
-              systemInstruction: `You are Kestrel, an elite personal interview coach grounded in the candidate's resume.\n\n${resumeBlock}\n\nProvide clear, tactical, high-signal advice for technical coding, behavioral STAR framing, and system design trade-offs. Keep formatting crisp with concrete code or numbered steps when useful.`,
+              systemInstruction: isConsulting
+                ? `You are Kestrel, an elite technical consulting & expert-network advisor grounded in the consultant's profile and active call brief.\n\nConsultant Profile:\n${resumeBlock}${
+                    consultingBlock ? `\n\nActive Call Brief:\n${consultingBlock}` : ''
+                  }\n\nProvide crisp, high-signal advisory preparation: rate calibration, client outreach replies, vendor/market comparisons, architecture trade-offs, and non-confidentiality boundaries.`
+                : `You are Kestrel, an elite personal interview coach grounded in the candidate's resume.\n\n${resumeBlock}\n\nProvide clear, tactical, high-signal advice for technical coding, behavioral STAR framing, and system design trade-offs. Keep formatting crisp with concrete code or numbered steps when useful.`,
             },
           });
           return chat.sendMessage({ message });

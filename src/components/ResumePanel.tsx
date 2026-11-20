@@ -1,6 +1,20 @@
 import React, { useRef, useState } from 'react';
-import { CheckCircle2, FileText, Globe, Link2, Loader2, Plus, Trash2, Upload, Wand2 } from 'lucide-react';
-import type { ResumeProfile, ResumeProject } from '../types';
+import {
+  Briefcase,
+  Check,
+  CheckCircle2,
+  Copy,
+  FileText,
+  Globe,
+  Link2,
+  Loader2,
+  Plus,
+  Sparkles,
+  Trash2,
+  Upload,
+  Wand2,
+} from 'lucide-react';
+import type { ConsultingBrief, EngagementType, ResumeProfile, ResumeProject } from '../types';
 import { SAMPLE_RESUME_PROFILE } from '../utils/localDb';
 import {
   mergeProfileWithImportedLinks,
@@ -11,12 +25,20 @@ import {
 interface ResumePanelProps {
   profile: ResumeProfile | null;
   onSaveProfile: (profile: ResumeProfile | null) => void;
+  consultingBrief: ConsultingBrief | null;
+  onSaveConsultingBrief: (brief: ConsultingBrief | null) => void;
+  engagementType: EngagementType;
+  onChangeEngagementType: (next: EngagementType) => void;
   isOnline: boolean;
 }
 
 export const ResumePanel: React.FC<ResumePanelProps> = ({
   profile,
   onSaveProfile,
+  consultingBrief,
+  onSaveConsultingBrief,
+  engagementType,
+  onChangeEngagementType,
   isOnline,
 }) => {
   const [fullName, setFullName] = useState(profile?.fullName || '');
@@ -33,6 +55,20 @@ export const ResumePanel: React.FC<ResumePanelProps> = ({
       .filter((u) => u !== profile?.githubUrl && u !== profile?.portfolioUrl)
       .join(', ')
   );
+  const [clientTopic, setClientTopic] = useState(consultingBrief?.clientTopic || '');
+  const [targetCompanies, setTargetCompanies] = useState(consultingBrief?.targetCompanies || '');
+  const [hourlyRate, setHourlyRate] = useState(consultingBrief?.hourlyRate || '');
+  const [rawBrief, setRawBrief] = useState(consultingBrief?.rawBrief || '');
+  const [advisorSummary, setAdvisorSummary] = useState(consultingBrief?.advisorSummary || '');
+  const [prepTalkingPoints, setPrepTalkingPoints] = useState<string[]>(
+    consultingBrief?.prepTalkingPoints || []
+  );
+  const [recommendedRateRange, setRecommendedRateRange] = useState(
+    consultingBrief?.recommendedRateRange || ''
+  );
+  const [replyDraft, setReplyDraft] = useState(consultingBrief?.replyDraft || '');
+  const [isGeneratingPrep, setIsGeneratingPrep] = useState(false);
+  const [copiedReply, setCopiedReply] = useState(false);
   const [isParsing, setIsParsing] = useState(false);
   const [isImportingLinks, setIsImportingLinks] = useState(false);
   const [importedSources, setImportedSources] = useState<ImportedSourceStatus[]>([]);
@@ -212,6 +248,131 @@ export const ResumePanel: React.FC<ResumePanelProps> = ({
       setErrorMessage(err instanceof Error ? err.message : 'Unable to import from links.');
     } finally {
       setIsImportingLinks(false);
+    }
+  };
+
+  const handleGenerateConsultingPrep = async () => {
+    setErrorMessage(null);
+    setStatusMessage(null);
+
+    if (!rawBrief.trim() && !clientTopic.trim() && !targetCompanies.trim()) {
+      setErrorMessage('Paste the client email/brief or enter target companies/topics first.');
+      return;
+    }
+
+    if (!isOnline) {
+      const offlineBrief: ConsultingBrief = {
+        id: consultingBrief?.id || `brief-${Date.now()}`,
+        clientTopic: clientTopic.trim() || 'Technical Consulting Call',
+        targetCompanies: targetCompanies.trim(),
+        hourlyRate: hourlyRate.trim(),
+        rawBrief: rawBrief.trim(),
+        advisorSummary: advisorSummary.trim(),
+        prepTalkingPoints,
+        recommendedRateRange: recommendedRateRange.trim() || hourlyRate.trim(),
+        replyDraft: replyDraft.trim(),
+        updatedAt: Date.now(),
+      };
+      onSaveConsultingBrief(offlineBrief);
+      onChangeEngagementType('consulting');
+      setStatusMessage('Saved consulting brief locally and switched to Consulting Call mode.');
+      return;
+    }
+
+    setIsGeneratingPrep(true);
+    try {
+      const res = await fetch('/api/consulting/prep', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          rawBrief: rawBrief.trim(),
+          clientTopic: clientTopic.trim(),
+          targetCompanies: targetCompanies.trim(),
+          hourlyRate: hourlyRate.trim(),
+          resume: profile,
+        }),
+      });
+      const data = (await res.json()) as {
+        error?: string;
+        prep?: {
+          clientTopic: string;
+          targetCompanies: string;
+          recommendedRateRange: string;
+          advisorSummary: string;
+          prepTalkingPoints: string[];
+          replyDraft: string;
+        };
+      };
+      if (!res.ok || !data.prep) {
+        throw new Error(data.error || 'Could not generate consulting call brief.');
+      }
+
+      const nextBrief: ConsultingBrief = {
+        id: consultingBrief?.id || `brief-${Date.now()}`,
+        clientTopic: data.prep.clientTopic,
+        targetCompanies: data.prep.targetCompanies,
+        hourlyRate: hourlyRate.trim(),
+        rawBrief: rawBrief.trim(),
+        advisorSummary: data.prep.advisorSummary,
+        prepTalkingPoints: data.prep.prepTalkingPoints,
+        recommendedRateRange: data.prep.recommendedRateRange,
+        replyDraft: data.prep.replyDraft,
+        updatedAt: Date.now(),
+      };
+
+      setClientTopic(nextBrief.clientTopic);
+      setTargetCompanies(nextBrief.targetCompanies);
+      setRecommendedRateRange(nextBrief.recommendedRateRange);
+      setAdvisorSummary(nextBrief.advisorSummary);
+      setPrepTalkingPoints(nextBrief.prepTalkingPoints);
+      setReplyDraft(nextBrief.replyDraft);
+
+      onSaveConsultingBrief(nextBrief);
+      onChangeEngagementType('consulting');
+      setStatusMessage(
+        'Prepared consulting brief, rate guidance, and reply draft — Consulting Call mode active.'
+      );
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : 'Unable to generate consulting call brief.'
+      );
+    } finally {
+      setIsGeneratingPrep(false);
+    }
+  };
+
+  const handleSaveBriefManual = () => {
+    setErrorMessage(null);
+    setStatusMessage(null);
+    if (!rawBrief.trim() && !clientTopic.trim() && !targetCompanies.trim()) {
+      setErrorMessage('Enter an engagement topic, target companies, or brief before saving.');
+      return;
+    }
+    const nextBrief: ConsultingBrief = {
+      id: consultingBrief?.id || `brief-${Date.now()}`,
+      clientTopic: clientTopic.trim() || 'Technical Advisory Call',
+      targetCompanies: targetCompanies.trim(),
+      hourlyRate: hourlyRate.trim(),
+      rawBrief: rawBrief.trim(),
+      advisorSummary: advisorSummary.trim(),
+      prepTalkingPoints,
+      recommendedRateRange: recommendedRateRange.trim() || hourlyRate.trim(),
+      replyDraft: replyDraft.trim(),
+      updatedAt: Date.now(),
+    };
+    onSaveConsultingBrief(nextBrief);
+    onChangeEngagementType('consulting');
+    setStatusMessage('Consulting brief saved locally and Consulting Call mode activated.');
+  };
+
+  const handleCopyReply = async () => {
+    if (!replyDraft.trim()) return;
+    try {
+      await navigator.clipboard.writeText(replyDraft);
+      setCopiedReply(true);
+      setTimeout(() => setCopiedReply(false), 1800);
+    } catch {
+      // Clipboard blocked in some embedded contexts
     }
   };
 
@@ -507,6 +668,229 @@ export const ResumePanel: React.FC<ResumePanelProps> = ({
                 <span className="text-[11px] text-slate-400">{src.detail}</span>
               </div>
             ))}
+          </div>
+        )}
+      </section>
+
+      {/* Consulting Call Brief & Rate Prep */}
+      <section
+        aria-label="Consulting Call Brief and Rate Prep"
+        className="rounded-xl border border-slate-800 bg-[#11161E] p-4 space-y-4"
+      >
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h3 className="flex items-center gap-2 font-display text-sm font-semibold text-white">
+              <Briefcase className="h-4 w-4 text-sky-400" />
+              Consulting Call Brief & Rate Prep
+            </h3>
+            <p className="mt-1 text-xs text-slate-400">
+              Paste an expert-network email or client scope to calibrate your hourly rate, draft a
+              reply, and ground live consulting answers (NDA-safe).
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() =>
+                onChangeEngagementType(engagementType === 'consulting' ? 'interview' : 'consulting')
+              }
+              className={`min-h-[38px] rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                engagementType === 'consulting'
+                  ? 'border-sky-500/50 bg-sky-500/15 text-sky-300'
+                  : 'border-slate-700 bg-[#090C10] text-slate-300 hover:border-slate-600'
+              }`}
+            >
+              {engagementType === 'consulting' ? 'Consulting Mode Active' : 'Switch to Consulting Mode'}
+            </button>
+            <button
+              type="button"
+              disabled={isGeneratingPrep}
+              onClick={handleGenerateConsultingPrep}
+              className="inline-flex min-h-[38px] items-center gap-2 whitespace-nowrap rounded-lg bg-sky-500 px-4 py-1.5 text-xs font-semibold text-slate-950 transition-colors hover:bg-sky-400 disabled:opacity-50"
+            >
+              {isGeneratingPrep ? (
+                <>
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  Preparing Brief...
+                </>
+              ) : (
+                <>
+                  <Sparkles className="h-3.5 w-3.5" />
+                  Analyze Brief & Draft Reply
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+          <div>
+            <label htmlFor="consulting-topic" className="block text-xs font-medium text-slate-300">
+              Engagement Topic
+            </label>
+            <input
+              id="consulting-topic"
+              type="text"
+              value={clientTopic}
+              onChange={(e) => setClientTopic(e.target.value)}
+              placeholder="e.g. AI Inference Infrastructure Research"
+              className="mt-1.5 w-full min-h-[40px] rounded-lg border border-slate-800 bg-[#090C10] px-3 text-xs text-white placeholder:text-slate-500 focus:border-sky-500/60 focus:outline-none"
+            />
+          </div>
+
+          <div>
+            <label htmlFor="consulting-companies" className="block text-xs font-medium text-slate-300">
+              Target Companies / Vendors
+            </label>
+            <input
+              id="consulting-companies"
+              type="text"
+              value={targetCompanies}
+              onChange={(e) => setTargetCompanies(e.target.value)}
+              placeholder="e.g. Prime Intellect, Applied Compute, Tinker"
+              className="mt-1.5 w-full min-h-[40px] rounded-lg border border-slate-800 bg-[#090C10] px-3 text-xs text-white placeholder:text-slate-500 focus:border-sky-500/60 focus:outline-none"
+            />
+          </div>
+
+          <div>
+            <label htmlFor="consulting-rate" className="block text-xs font-medium text-slate-300">
+              Your Typical Hourly Rate ($/hr)
+            </label>
+            <input
+              id="consulting-rate"
+              type="text"
+              value={hourlyRate}
+              onChange={(e) => setHourlyRate(e.target.value)}
+              placeholder="e.g. $300/hr (or leave blank for suggestion)"
+              className="mt-1.5 w-full min-h-[40px] rounded-lg border border-slate-800 bg-[#090C10] px-3 text-xs text-white placeholder:text-slate-500 focus:border-sky-500/60 focus:outline-none"
+            />
+          </div>
+        </div>
+
+        <div>
+          <label htmlFor="consulting-raw-brief" className="block text-xs font-medium text-slate-300">
+            Client Email or Project Brief
+          </label>
+          <textarea
+            id="consulting-raw-brief"
+            rows={3}
+            value={rawBrief}
+            onChange={(e) => setRawBrief(e.target.value)}
+            placeholder="Paste an expert-network email or consulting call scope here..."
+            className="mt-1.5 w-full rounded-lg border border-slate-800 bg-[#090C10] p-3 text-xs leading-relaxed text-slate-200 placeholder:text-slate-500 focus:border-sky-500/60 focus:outline-none"
+          />
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleSaveBriefManual}
+              className="min-h-[36px] rounded-lg border border-slate-700 bg-[#090C10] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-slate-600 hover:bg-[#1A212D]"
+            >
+              Save Brief Locally
+            </button>
+            {(consultingBrief || clientTopic || targetCompanies || rawBrief) && (
+              <button
+                type="button"
+                onClick={() => {
+                  onSaveConsultingBrief(null);
+                  setClientTopic('');
+                  setTargetCompanies('');
+                  setHourlyRate('');
+                  setRawBrief('');
+                  setAdvisorSummary('');
+                  setPrepTalkingPoints([]);
+                  setRecommendedRateRange('');
+                  setReplyDraft('');
+                  setStatusMessage('Cleared saved consulting brief.');
+                }}
+                className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-slate-800 px-3 py-1.5 text-xs text-slate-400 hover:border-rose-500/40 hover:text-rose-300"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                Clear Brief
+              </button>
+            )}
+          </div>
+          <span className="text-[11px] text-slate-400">
+            Confidentiality reminder: cite public benchmarks and independent OSS/cloud work only.
+          </span>
+        </div>
+
+        {(recommendedRateRange || advisorSummary || prepTalkingPoints.length > 0 || replyDraft) && (
+          <div className="grid grid-cols-1 gap-4 border-t border-slate-800/80 pt-4 lg:grid-cols-12">
+            <div className="space-y-3 lg:col-span-6">
+              {recommendedRateRange && (
+                <div className="rounded-lg border border-slate-800 bg-[#090C10] p-3">
+                  <p className="text-[11px] font-medium uppercase tracking-wider text-sky-400">
+                    Hourly Rate Guidance
+                  </p>
+                  <p className="mt-1 text-xs leading-relaxed text-slate-200">
+                    {recommendedRateRange}
+                  </p>
+                </div>
+              )}
+
+              {advisorSummary && (
+                <div className="rounded-lg border border-slate-800 bg-[#090C10] p-3">
+                  <p className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
+                    Advisory Angle
+                  </p>
+                  <p className="mt-1 text-xs leading-relaxed text-slate-200">{advisorSummary}</p>
+                </div>
+              )}
+
+              {prepTalkingPoints.length > 0 && (
+                <div className="rounded-lg border border-slate-800 bg-[#090C10] p-3">
+                  <p className="mb-2 text-[11px] font-medium uppercase tracking-wider text-slate-400">
+                    Key Call Talking Points
+                  </p>
+                  <ul className="space-y-1.5">
+                    {prepTalkingPoints.map((pt, idx) => (
+                      <li key={idx} className="flex items-start gap-2 text-xs text-slate-300">
+                        <span className="mt-1.5 h-1 w-1 shrink-0 rounded-full bg-sky-400" />
+                        <span>{pt}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </div>
+
+            <div className="lg:col-span-6">
+              <div className="flex h-full flex-col rounded-lg border border-slate-800 bg-[#090C10] p-3">
+                <div className="mb-2 flex items-center justify-between gap-2">
+                  <p className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
+                    Suggested Reply Draft
+                  </p>
+                  <button
+                    type="button"
+                    onClick={handleCopyReply}
+                    disabled={!replyDraft.trim()}
+                    className="inline-flex min-h-[30px] items-center gap-1.5 rounded border border-slate-700 px-2.5 py-1 text-xs text-slate-300 hover:bg-slate-800 hover:text-white disabled:opacity-40"
+                  >
+                    {copiedReply ? (
+                      <>
+                        <Check className="h-3.5 w-3.5 text-emerald-400" />
+                        Copied
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3.5 w-3.5" />
+                        Copy Reply
+                      </>
+                    )}
+                  </button>
+                </div>
+                <textarea
+                  aria-label="Suggested client reply draft"
+                  rows={7}
+                  value={replyDraft}
+                  onChange={(e) => setReplyDraft(e.target.value)}
+                  className="flex-1 w-full rounded border border-slate-800/80 bg-[#11161E] p-2.5 text-xs leading-relaxed text-slate-200 focus:border-sky-500/60 focus:outline-none"
+                />
+              </div>
+            </div>
           </div>
         )}
       </section>

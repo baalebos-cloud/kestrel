@@ -1,6 +1,8 @@
-export type InterviewMode = 'auto' | 'technical' | 'behavioral' | 'system_design';
+export type EngagementType = 'interview' | 'consulting';
 
-export type QuestionCategory = 'technical' | 'behavioral' | 'system_design';
+export type InterviewMode = 'auto' | 'technical' | 'behavioral' | 'system_design' | 'advisory';
+
+export type QuestionCategory = 'technical' | 'behavioral' | 'system_design' | 'advisory';
 
 export interface ResumeProject {
   name: string;
@@ -20,6 +22,19 @@ export interface ResumeProfile {
   githubUrl?: string;
   portfolioUrl?: string;
   sourceLinks?: string[];
+  updatedAt: number;
+}
+
+export interface ConsultingBrief {
+  id: string;
+  clientTopic: string;
+  targetCompanies: string;
+  hourlyRate: string;
+  rawBrief: string;
+  advisorSummary: string;
+  prepTalkingPoints: string[];
+  recommendedRateRange: string;
+  replyDraft: string;
   updatedAt: number;
 }
 
@@ -110,4 +125,5 @@ export interface OverlaySettings {
   compactHeader: boolean;
   autoDetectQuestions: boolean;
   deepThinkingDefault: boolean;
+  engagementType: EngagementType;
 }

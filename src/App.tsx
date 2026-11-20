@@ -16,6 +16,8 @@ import {
 import type {
   ChatMessage,
   CoachingAnswer,
+  ConsultingBrief,
+  EngagementType,
   InterviewMode,
   OverlaySettings,
   ResumeProfile,
@@ -25,16 +27,19 @@ import type {
 import {
   DEFAULT_OVERLAY_SETTINGS,
   loadChatHistory,
+  loadConsultingBrief,
   loadOverlaySettings,
   loadResumeProfile,
   loadSavedSessions,
   saveChatHistory,
+  saveConsultingBrief,
   saveOverlaySettings,
   saveResumeProfile,
   saveSessions,
 } from './utils/localDb';
 import { detectCompletedQuestion, normalizeCoachingAnswer } from './utils/questionDetector';
 import { buildOfflineCoachingAnswer } from './utils/offlineVault';
+import { getQuickPromptsForEngagement } from './utils/consultingPrep';
 import { useLiveTranscription } from './hooks/useAudioPipeline';
 import { useOnlineStatus } from './hooks/usePWAInstall';
 import { StealthOverlayHud } from './components/StealthOverlayHud';
@@ -46,37 +51,20 @@ import { OfflineIndicator } from './components/OfflineIndicator';
 
 type ActiveTab = 'overlay' | 'chat' | 'resume' | 'vault';
 
-const QUICK_PROMPTS: Array<{ label: string; mode: InterviewMode; question: string }> = [
-  {
-    label: 'LRU Cache (Technical)',
-    mode: 'technical',
-    question: 'Implement an LRU cache in TypeScript with O(1) get and put operations.',
-  },
-  {
-    label: 'Rate Limiter (System Design)',
-    mode: 'system_design',
-    question:
-      'How would you design a distributed rate limiter handling 100k requests per second?',
-  },
-  {
-    label: 'Production Incident (Behavioral)',
-    mode: 'behavioral',
-    question:
-      'Tell me about a time you diagnosed a high-severity production latency issue under pressure.',
-  },
-];
-
 export default function App() {
   const isOnline = useOnlineStatus();
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('overlay');
   const [mode, setMode] = useState<InterviewMode>('auto');
   const [resume, setResume] = useState<ResumeProfile | null>(null);
+  const [consultingBrief, setConsultingBrief] = useState<ConsultingBrief | null>(null);
   const [sessions, setSessions] = useState<SavedSession[]>([]);
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const [overlaySettings, setOverlaySettings] = useState<OverlaySettings>(
     DEFAULT_OVERLAY_SETTINGS
   );
+  const engagementType: EngagementType = overlaySettings.engagementType || 'interview';
+  const quickPrompts = getQuickPromptsForEngagement(engagementType, consultingBrief);
 
   // Live session state
   const [sessionTitle, setSessionTitle] = useState('Live Interview Session');
@@ -118,13 +106,16 @@ export default function App() {
   // Hydrate local IndexedDB on boot
   useEffect(() => {
     void (async () => {
-      const [loadedResume, loadedSessions, loadedChat, loadedSettings] = await Promise.all([
-        loadResumeProfile(),
-        loadSavedSessions(),
-        loadChatHistory(),
-        loadOverlaySettings(),
-      ]);
+      const [loadedResume, loadedBrief, loadedSessions, loadedChat, loadedSettings] =
+        await Promise.all([
+          loadResumeProfile(),
+          loadConsultingBrief(),
+          loadSavedSessions(),
+          loadChatHistory(),
+          loadOverlaySettings(),
+        ]);
       setResume(loadedResume);
+      setConsultingBrief(loadedBrief);
       setSessions(loadedSessions);
       setChatMessages(loadedChat);
       setOverlaySettings(loadedSettings);
@@ -139,9 +130,29 @@ export default function App() {
     });
   }, []);
 
+  const handleChangeEngagementType = useCallback(
+    (next: EngagementType) => {
+      setMode('auto');
+      updateOverlaySettings({ engagementType: next });
+      setSessionTitle((prev) =>
+        next === 'consulting' && prev === 'Live Interview Session'
+          ? 'Live Consulting Call'
+          : next === 'interview' && prev === 'Live Consulting Call'
+          ? 'Live Interview Session'
+          : prev
+      );
+    },
+    [updateOverlaySettings]
+  );
+
   const handleSaveResume = useCallback((next: ResumeProfile | null) => {
     setResume(next);
     void saveResumeProfile(next);
+  }, []);
+
+  const handleSaveConsultingBrief = useCallback((next: ConsultingBrief | null) => {
+    setConsultingBrief(next);
+    void saveConsultingBrief(next);
   }, []);
 
   const handleUpdateChat = useCallback((next: ChatMessage[]) => {
@@ -192,6 +203,8 @@ export default function App() {
             question: cleanQ,
             mode,
             resume,
+            engagementType,
+            consultingBrief,
             deepThinking: useDeep,
             conversationContext: transcriptRef.current.slice(-6).map((t) => t.text),
           }),
@@ -308,7 +321,7 @@ export default function App() {
         }
       }
     },
-    [isOnline, mode, overlaySettings.deepThinkingDefault, resume, sessions]
+    [consultingBrief, engagementType, isOnline, mode, overlaySettings.deepThinkingDefault, resume, sessions]
   );
 
   // Automatic question detection pipeline when final or settled speech chunks arrive
@@ -599,7 +612,7 @@ export default function App() {
       {/* Main Container */}
       <main className="mx-auto max-w-7xl px-4 pt-5 sm:px-6">
         {/* Workspace Utility Strip (outside top bar per Top Bar Contract) */}
-        <div className="mb-4 flex items-center justify-between gap-3 border-b border-slate-800/70 pb-3">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/70 pb-3">
           <div className="flex min-w-0 items-center gap-2 text-xs text-slate-400">
             <span className="truncate font-medium text-slate-200">
               {resume ? `${resume.fullName} · ${resume.targetRole}` : 'No resume loaded'}
@@ -621,7 +634,32 @@ export default function App() {
             )}
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <div
+              role="group"
+              aria-label="Engagement Type"
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-[#11161E] p-1"
+            >
+              {(
+                [
+                  { id: 'interview', label: 'Job Interview' },
+                  { id: 'consulting', label: 'Consulting Call' },
+                ] as const
+              ).map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => handleChangeEngagementType(item.id)}
+                  className={`min-h-[30px] rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                    engagementType === item.id
+                      ? 'bg-[#1A212D] text-sky-300 shadow-sm'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
             <PWAInstallButton />
           </div>
         </div>
@@ -664,19 +702,25 @@ export default function App() {
             <div className="space-y-4 lg:col-span-8">
               {/* Coaching Controls Bar */}
               <div className="flex flex-col gap-2.5 rounded-xl border border-slate-800 bg-[#11161E] p-2.5 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:p-3">
-                {/* Segmented Interview Mode Switch */}
+                {/* Segmented Coaching Mode Switch */}
                 <div
                   role="group"
                   aria-label="Interview Coaching Mode"
                   className="grid grid-cols-4 items-center gap-1 rounded-lg bg-[#090C10] p-1 sm:flex"
                 >
-                  {(
-                    [
-                      { id: 'auto', label: 'Auto', fullLabel: 'Auto-Detect' },
-                      { id: 'technical', label: 'Tech', fullLabel: 'Technical' },
-                      { id: 'behavioral', label: 'STAR', fullLabel: 'Behavioral' },
-                      { id: 'system_design', label: 'Design', fullLabel: 'System Design' },
-                    ] as const
+                  {(engagementType === 'consulting'
+                    ? ([
+                        { id: 'auto', label: 'Auto', fullLabel: 'Auto-Detect' },
+                        { id: 'advisory', label: 'Advise', fullLabel: 'Advisory' },
+                        { id: 'system_design', label: 'Arch', fullLabel: 'Architecture' },
+                        { id: 'technical', label: 'Tech', fullLabel: 'Technical' },
+                      ] as const)
+                    : ([
+                        { id: 'auto', label: 'Auto', fullLabel: 'Auto-Detect' },
+                        { id: 'technical', label: 'Tech', fullLabel: 'Technical' },
+                        { id: 'behavioral', label: 'STAR', fullLabel: 'Behavioral' },
+                        { id: 'system_design', label: 'Design', fullLabel: 'System Design' },
+                      ] as const)
                   ).map((item) => (
                     <button
                       key={item.id}
@@ -702,7 +746,7 @@ export default function App() {
                     aria-label="Capture Call Audio"
                     onClick={() => void liveAudio.startListening('tab')}
                     className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-[#090C10] px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:border-slate-600 sm:px-3"
-                    title="Capture interviewer audio directly from Zoom/Meet/Teams browser tab"
+                    title="Capture caller audio directly from Zoom/Meet/Teams browser tab"
                   >
                     <MonitorSpeaker className="h-3.5 w-3.5 shrink-0 text-sky-400" />
                     <span className="truncate sm:hidden">Call</span>
@@ -762,6 +806,7 @@ export default function App() {
                 isListening={liveAudio.isListening}
                 liveTranscriptPreview={interimText}
                 settings={overlaySettings}
+                engagementType={engagementType}
                 onUpdateSettings={updateOverlaySettings}
                 onEscalateDeepThinking={(q) => void requestAnswerForQuestion(q, true)}
               />
@@ -773,7 +818,11 @@ export default function App() {
                     type="text"
                     value={manualQuestion}
                     onChange={(e) => setManualQuestion(e.target.value)}
-                    placeholder="Type or paste an interviewer question for instant teleprompter output..."
+                    placeholder={
+                      engagementType === 'consulting'
+                        ? 'Type or paste a client or analyst question for instant advisory guidance...'
+                        : 'Type or paste an interviewer question for instant teleprompter output...'
+                    }
                     aria-label="Interviewer question input"
                     className="flex-1 min-h-[44px] rounded-lg border border-slate-800 bg-[#090C10] px-3.5 text-sm text-white placeholder:text-slate-500 focus:border-sky-500/60 focus:outline-none"
                   />
@@ -788,8 +837,10 @@ export default function App() {
                 </form>
 
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-xs text-slate-400">Practice triggers:</span>
-                  {QUICK_PROMPTS.map((item) => (
+                  <span className="text-xs text-slate-400">
+                    {engagementType === 'consulting' ? 'Consulting scenarios:' : 'Practice triggers:'}
+                  </span>
+                  {quickPrompts.map((item) => (
                     <button
                       key={item.label}
                       type="button"
@@ -862,7 +913,11 @@ export default function App() {
                     >
                       <div className="flex items-center justify-between text-[11px] text-slate-500">
                         <span className="font-medium text-sky-400">
-                          {item.speaker === 'interviewer' ? 'Interviewer' : 'You'}
+                          {item.speaker === 'interviewer'
+                            ? engagementType === 'consulting'
+                              ? 'Client / Analyst'
+                              : 'Interviewer'
+                            : 'You'}
                         </span>
                         <span className="font-mono tabular-nums">
                           {new Date(item.timestamp).toLocaleTimeString([], {
@@ -915,23 +970,58 @@ export default function App() {
                 </div>
               </section>
 
-              {/* Resume Grounding Card */}
-              <section className="rounded-xl border border-slate-800 bg-[#11161E] p-4">
+              {/* Resume & Call Brief Grounding Card */}
+              <section className="rounded-xl border border-slate-800 bg-[#11161E] p-4 space-y-3">
                 <div className="flex items-center justify-between gap-2">
                   <h2 className="font-display text-sm font-semibold text-white">
-                    Active Resume Grounding
+                    {engagementType === 'consulting'
+                      ? 'Active Consulting Context'
+                      : 'Active Resume Grounding'}
                   </h2>
                   <button
                     type="button"
                     onClick={() => setActiveTab('resume')}
                     className="text-xs font-medium text-sky-400 hover:underline"
                   >
-                    {resume ? 'Edit Resume' : 'Upload Resume'}
+                    {engagementType === 'consulting'
+                      ? consultingBrief
+                        ? 'Edit Brief'
+                        : 'Add Call Brief'
+                      : resume
+                      ? 'Edit Resume'
+                      : 'Upload Resume'}
                   </button>
                 </div>
 
+                {engagementType === 'consulting' && (
+                  <div className="rounded-lg border border-slate-800 bg-[#090C10] p-2.5 text-xs space-y-1">
+                    {consultingBrief ? (
+                      <>
+                        <p className="font-medium text-sky-300">
+                          {consultingBrief.clientTopic || 'Consulting Engagement'}
+                        </p>
+                        {consultingBrief.targetCompanies && (
+                          <p className="text-[11px] text-slate-300">
+                            Scope: {consultingBrief.targetCompanies}
+                          </p>
+                        )}
+                        {(consultingBrief.hourlyRate || consultingBrief.recommendedRateRange) && (
+                          <p className="text-[11px] text-slate-400">
+                            Rate: {consultingBrief.hourlyRate || consultingBrief.recommendedRateRange}
+                          </p>
+                        )}
+                      </>
+                    ) : (
+                      <p className="text-[11px] text-slate-400">
+                        No Call Brief saved yet. Add target companies & hourly rate in Resume
+                        Context to tailor advisory guidance.
+                      </p>
+                    )}
+                  </div>
+                )}
+
                 {resume ? (
-                  <div className="mt-3 space-y-2 text-xs">
+                  <div className="space-y-2 text-xs">
                     <p className="font-medium text-slate-200">
                       {resume.fullName} · {resume.targetRole}
                     </p>
@@ -956,7 +1046,7 @@ export default function App() {
                     )}
                   </div>
                 ) : (
-                  <p className="mt-2 text-xs leading-relaxed text-slate-400">
+                  <p className="text-xs leading-relaxed text-slate-400">
                     Upload or paste your resume so generated answers cite your actual projects,
                     architecture ownership, and metrics.
                   </p>
@@ -971,6 +1061,8 @@ export default function App() {
             messages={chatMessages}
             onUpdateMessages={handleUpdateChat}
             resume={resume}
+            consultingBrief={consultingBrief}
+            engagementType={engagementType}
             isOnline={isOnline}
           />
         )}
@@ -980,6 +1072,10 @@ export default function App() {
             <ResumePanel
               profile={resume}
               onSaveProfile={handleSaveResume}
+              consultingBrief={consultingBrief}
+              onSaveConsultingBrief={handleSaveConsultingBrief}
+              engagementType={engagementType}
+              onChangeEngagementType={handleChangeEngagementType}
               isOnline={isOnline}
             />
           </div>

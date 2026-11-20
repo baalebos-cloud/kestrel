@@ -182,7 +182,12 @@ export function normalizeCoachingAnswer(
   deepThinking: boolean,
   source: 'live' | 'offline' = 'live'
 ): CoachingAnswer {
-  const validCategories: QuestionCategory[] = ['technical', 'behavioral', 'system_design'];
+  const validCategories: QuestionCategory[] = [
+    'technical',
+    'behavioral',
+    'system_design',
+    'advisory',
+  ];
   const rawCat = String(rawPayload.category ?? '').toLowerCase() as QuestionCategory;
   const category = validCategories.includes(rawCat)
     ? rawCat
