@@ -76,4 +76,23 @@ describe('modelFailover', () => {
     assert.equal(result, 'recovered-primary');
     assert.equal(primaryAttempts, 2);
   });
+
+  it('aborts immediately without failover when externalSignal aborts', async () => {
+    const ext = new AbortController();
+    let calls = 0;
+    const p = withModelFailover(
+      'gemini-3.1-flash-lite',
+      'gemini-4-hydrogen',
+      async (_model, sig) => {
+        calls += 1;
+        return new Promise((_resolve, reject) => {
+          sig.addEventListener('abort', () => reject(new Error('503 aborted')), { once: true });
+        });
+      },
+      { attemptTimeoutMs: 5000, externalSignal: ext.signal }
+    );
+    setTimeout(() => ext.abort(), 15);
+    await assert.rejects(() => p);
+    assert.equal(calls, 1);
+  });
 });

@@ -25,19 +25,38 @@ import {
 } from './src/utils/consultingPrep.ts';
 import { buildJobDescriptionContextBlock } from './src/utils/jobDescription.ts';
 import { withModelFailover } from './src/utils/modelFailover.ts';
+import { DelimitedStreamParser, META_MARKER } from './src/utils/streamDelimiter.ts';
+import {
+  completeWithOpenAiCompatibleFallback,
+  getConfiguredFallbackProviders,
+  shouldTriggerProviderFallback,
+  streamWithOpenAiCompatibleFallback,
+  transcribeWithFallbackProviders,
+  type ChatTurnMessage,
+} from './src/utils/llmFallback.ts';
 import type { ConsultingBrief, EngagementType, JobDescriptionProfile } from './src/types.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
+const aiClientCache = new Map<string, GoogleGenAI>();
+
+function hasGeminiKey(): boolean {
+  return Boolean(process.env.GEMINI_API_KEY?.trim());
+}
 
 function getAiClient(apiVersion?: string): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) {
     throw new Error('GEMINI_API_KEY is not configured in the environment.');
   }
-  return new GoogleGenAI({
+  const cacheKey = `${apiKey}:${apiVersion || 'default'}`;
+  const existing = aiClientCache.get(cacheKey);
+  if (existing) {
+    return existing;
+  }
+  const client = new GoogleGenAI({
     apiKey,
     ...(apiVersion ? { apiVersion } : {}),
     httpOptions: {
@@ -46,6 +65,64 @@ function getAiClient(apiVersion?: string): GoogleGenAI {
       },
     },
   });
+  aiClientCache.set(cacheKey, client);
+  return client;
+}
+
+async function runTextWithGeminiOrFallback(opts: {
+  geminiFn?: () => Promise<{ result: { text?: string }; modelUsed: string }>;
+  systemInstruction: string;
+  prompt?: string;
+  messages?: ChatTurnMessage[];
+  jsonMode?: boolean;
+  maxTokens?: number;
+  externalSignal?: AbortSignal;
+}): Promise<{ text: string; modelUsed: string }> {
+  const fallbackProviders = getConfiguredFallbackProviders();
+  let lastGeminiErr: unknown = null;
+
+  if (hasGeminiKey() && opts.geminiFn) {
+    try {
+      const { result, modelUsed } = await opts.geminiFn();
+      const text = (result.text || '').trim();
+      if (text) {
+        return { text, modelUsed };
+      }
+      lastGeminiErr = new Error('Gemini returned empty response');
+    } catch (err) {
+      if (
+        opts.externalSignal?.aborted ||
+        !shouldTriggerProviderFallback(err, opts.externalSignal)
+      ) {
+        throw err;
+      }
+      lastGeminiErr = err;
+    }
+  } else if (!hasGeminiKey()) {
+    lastGeminiErr = new Error('GEMINI_API_KEY is not configured in the environment.');
+  }
+
+  if (fallbackProviders.length > 0) {
+    const msgs: ChatTurnMessage[] =
+      opts.messages && opts.messages.length > 0
+        ? opts.messages
+        : opts.prompt
+        ? [{ role: 'user', content: opts.prompt }]
+        : [];
+    if (msgs.length > 0) {
+      const fb = await completeWithOpenAiCompatibleFallback({
+        systemInstruction: opts.systemInstruction,
+        messages: msgs,
+        jsonMode: opts.jsonMode,
+        maxTokens: opts.maxTokens,
+        externalSignal: opts.externalSignal,
+        providers: fallbackProviders,
+      });
+      return { text: fb.text, modelUsed: fb.modelUsed };
+    }
+  }
+
+  throw lastGeminiErr ?? new Error('No LLM provider succeeded.');
 }
 
 function formatGeminiError(err: unknown): { status: number; message: string } {
@@ -72,13 +149,17 @@ function formatGeminiError(err: unknown): { status: number; message: string } {
   if (raw.includes('RESOURCE_EXHAUSTED') || raw.includes('429')) {
     return {
       status: 429,
-      message: 'Rate limit reached. Switch to Offline Vault mode or retry shortly.',
+      message: 'Rate limit reached across active cloud providers. Offline Vault remains ready.',
     };
   }
-  if (raw.includes('GEMINI_API_KEY is not configured')) {
+  if (
+    raw.includes('GEMINI_API_KEY is not configured') ||
+    raw.includes('No Groq or OpenAI fallback API key configured')
+  ) {
     return {
       status: 503,
-      message: 'Gemini API key is unavailable. Offline Vault mode remains ready.',
+      message:
+        'No live cloud API key configured (Gemini, Groq, or OpenAI). Offline Vault mode remains ready.',
     };
   }
   // Extract clean message if error string is JSON-wrapped or contains embedded JSON
@@ -443,7 +524,14 @@ async function createApp() {
   app.use(express.json({ limit: '15mb' }));
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, hasKey: Boolean(process.env.GEMINI_API_KEY) });
+    const fallbackProviders = getConfiguredFallbackProviders();
+    res.json({
+      ok: true,
+      hasKey: hasGeminiKey(),
+      hasGroqKey: Boolean(process.env.GROQ_API_KEY?.trim()),
+      hasOpenAiKey: Boolean(process.env.OPENAI_API_KEY?.trim()),
+      fallbackProviders: fallbackProviders.map((p) => p.label),
+    });
   });
 
   // 1. Resume Parsing (fast extraction with gemini-3.1-flash-lite, supports plain text & PDF inlineData)
@@ -461,11 +549,11 @@ async function createApp() {
         return;
       }
 
-      const ai = getAiClient();
       const promptSuffix = `Extract structured interview context from this candidate resume.${
         targetRole ? ` Target Role override: ${targetRole}.` : ''
-      } Also include "extractedText": a clean, plain-text, human-readable version of the resume (not JSON, no markdown code blocks).`;
+      } Also include "extractedText": a clean, plain-text, human-readable version of the resume (not JSON, no markdown code blocks). Return strictly valid JSON with keys: fullName, targetRole, yearsExperience, summary, extractedText, coreSkills (string[]), projects ({name, impact, techStack}[]).`;
 
+      const textPrompt = `${promptSuffix}\n\nResume:\n${(rawText || '').slice(0, 12000)}`;
       const contents = fileBase64
         ? {
             parts: [
@@ -478,58 +566,68 @@ async function createApp() {
               { text: promptSuffix },
             ],
           }
-        : `${promptSuffix}\n\nResume:\n${(rawText || '').slice(0, 12000)}`;
+        : textPrompt;
 
-      const { result: response, modelUsed } = await withModelFailover(
-        'gemini-3.1-flash-lite',
-        'gemini-4-hydrogen',
-        (modelToUse) =>
-          ai.models.generateContent({
-            model: modelToUse,
-            contents,
-            config: {
-              thinkingConfig: {
-                thinkingLevel:
-                  modelToUse === 'gemini-3.1-flash-lite'
-                    ? ThinkingLevel.MINIMAL
-                    : ThinkingLevel.LOW,
-              },
-              systemInstruction:
-                'You extract concise, factual resume highlights for live interview grounding. Return strictly valid JSON matching the schema.',
-              responseMimeType: 'application/json',
-              responseSchema: {
-                type: Type.OBJECT,
-                properties: {
-                  fullName: { type: Type.STRING },
-                  targetRole: { type: Type.STRING },
-                  yearsExperience: { type: Type.STRING },
-                  summary: { type: Type.STRING },
-                  extractedText: { type: Type.STRING },
-                  coreSkills: {
-                    type: Type.ARRAY,
-                    items: { type: Type.STRING },
+      const { text: rawResponseText, modelUsed } = await runTextWithGeminiOrFallback({
+        geminiFn: () => {
+          const ai = getAiClient();
+          return withModelFailover(
+            'gemini-3.1-flash-lite',
+            'gemini-4-hydrogen',
+            (modelToUse) =>
+              ai.models.generateContent({
+                model: modelToUse,
+                contents,
+                config: {
+                  thinkingConfig: {
+                    thinkingLevel:
+                      modelToUse === 'gemini-3.1-flash-lite'
+                        ? ThinkingLevel.MINIMAL
+                        : ThinkingLevel.LOW,
                   },
-                  projects: {
-                    type: Type.ARRAY,
-                    items: {
-                      type: Type.OBJECT,
-                      properties: {
-                        name: { type: Type.STRING },
-                        impact: { type: Type.STRING },
-                        techStack: {
-                          type: Type.ARRAY,
-                          items: { type: Type.STRING },
+                  systemInstruction:
+                    'You extract concise, factual resume highlights for live interview grounding. Return strictly valid JSON matching the schema.',
+                  responseMimeType: 'application/json',
+                  responseSchema: {
+                    type: Type.OBJECT,
+                    properties: {
+                      fullName: { type: Type.STRING },
+                      targetRole: { type: Type.STRING },
+                      yearsExperience: { type: Type.STRING },
+                      summary: { type: Type.STRING },
+                      extractedText: { type: Type.STRING },
+                      coreSkills: {
+                        type: Type.ARRAY,
+                        items: { type: Type.STRING },
+                      },
+                      projects: {
+                        type: Type.ARRAY,
+                        items: {
+                          type: Type.OBJECT,
+                          properties: {
+                            name: { type: Type.STRING },
+                            impact: { type: Type.STRING },
+                            techStack: {
+                              type: Type.ARRAY,
+                              items: { type: Type.STRING },
+                            },
+                          },
                         },
                       },
                     },
                   },
                 },
-              },
-            },
-          })
-      );
+              })
+          );
+        },
+        systemInstruction:
+          'You extract concise, factual resume highlights for live interview grounding. Return strictly valid JSON.',
+        prompt: !fileBase64 ? textPrompt : undefined,
+        jsonMode: true,
+        maxTokens: 1600,
+      });
 
-      const parsed = safeParseJsonServer<Record<string, unknown>>(response.text, {});
+      const parsed = safeParseJsonServer<Record<string, unknown>>(rawResponseText, {});
       res.json({ profile: parsed, modelUsed });
     } catch (err) {
       const { status, message } = formatGeminiError(err);
@@ -577,7 +675,6 @@ async function createApp() {
         return;
       }
 
-      const ai = getAiClient();
       const sparseUrls: string[] = [];
       const collectedTexts: string[] = [];
       const fallbackSkillsPool: string[] = [];
@@ -637,8 +734,9 @@ async function createApp() {
       );
 
       // For JS-rendered SPAs or pages that blocked simple HTML fetch, ask Gemini URL Context tool
-      if (sparseUrls.length > 0) {
+      if (sparseUrls.length > 0 && hasGeminiKey()) {
         try {
+          const ai = getAiClient();
           const urlCtxRes = await withModelFailover(
             'gemini-4-hydrogen',
             'gemini-3.1-flash-lite',
@@ -682,66 +780,76 @@ async function createApp() {
       }
 
       const combinedDossier = collectedTexts.join('\n\n---\n\n').slice(0, 12000);
-      const runExtraction = (modelToUse: string) =>
-        ai.models.generateContent({
-          model: modelToUse,
-          contents: `Extract structured interview context from these fetched candidate sources.${
-            targetRole ? ` Target Role preference: ${targetRole}.` : ''
-          }\n\nSources:\n${combinedDossier}\n\nReturn compact JSON matching the schema with:
+      const extractionPrompt = `Extract structured interview context from these fetched candidate sources.${
+        targetRole ? ` Target Role preference: ${targetRole}.` : ''
+      }\n\nSources:\n${combinedDossier}\n\nReturn compact JSON with keys:
 - fullName: candidate full name
 - targetRole: concise engineering title
 - yearsExperience: optional short string
 - summary: concise 2-sentence engineering bio citing real focus areas
 - coreSkills: up to 16 concrete technologies/frameworks/tools (short strings)
-- projects: 5 to 8 notable projects combining portfolio highlights AND GitHub repositories (e.g. dare, Debugmate, TownScribe, LivenessAuth, etc.), each with name, a non-empty 1-sentence factual description/impact, and techStack array`,
-          config: {
-            thinkingConfig: {
-              thinkingLevel:
-                modelToUse === 'gemini-3.1-flash-lite'
-                  ? ThinkingLevel.MINIMAL
-                  : ThinkingLevel.LOW,
-            },
-            ...(modelToUse === 'gemini-3.1-flash-lite' ? { maxOutputTokens: 1600 } : {}),
-            systemInstruction:
-              'Return strictly valid, compact JSON matching the schema. Only state facts present in the provided sources. Never leave project impact empty.',
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                fullName: { type: Type.STRING },
-                targetRole: { type: Type.STRING },
-                yearsExperience: { type: Type.STRING },
-                summary: { type: Type.STRING },
-                coreSkills: {
-                  type: Type.ARRAY,
-                  items: { type: Type.STRING },
-                },
-                projects: {
-                  type: Type.ARRAY,
-                  items: {
+- projects: 5 to 8 notable projects combining portfolio highlights AND GitHub repositories, each with name, a non-empty 1-sentence factual description/impact, and techStack array`;
+
+      const { text: primaryRawText, modelUsed: initialModel } = await runTextWithGeminiOrFallback({
+        geminiFn: () => {
+          const ai = getAiClient();
+          return withModelFailover(
+            'gemini-3.1-flash-lite',
+            'gemini-4-hydrogen',
+            (modelToUse) =>
+              ai.models.generateContent({
+                model: modelToUse,
+                contents: extractionPrompt,
+                config: {
+                  thinkingConfig: {
+                    thinkingLevel:
+                      modelToUse === 'gemini-3.1-flash-lite'
+                        ? ThinkingLevel.MINIMAL
+                        : ThinkingLevel.LOW,
+                  },
+                  ...(modelToUse === 'gemini-3.1-flash-lite' ? { maxOutputTokens: 1600 } : {}),
+                  systemInstruction:
+                    'Return strictly valid, compact JSON matching the schema. Only state facts present in the provided sources. Never leave project impact empty.',
+                  responseMimeType: 'application/json',
+                  responseSchema: {
                     type: Type.OBJECT,
                     properties: {
-                      name: { type: Type.STRING },
-                      impact: { type: Type.STRING },
-                      techStack: {
+                      fullName: { type: Type.STRING },
+                      targetRole: { type: Type.STRING },
+                      yearsExperience: { type: Type.STRING },
+                      summary: { type: Type.STRING },
+                      coreSkills: {
                         type: Type.ARRAY,
                         items: { type: Type.STRING },
                       },
+                      projects: {
+                        type: Type.ARRAY,
+                        items: {
+                          type: Type.OBJECT,
+                          properties: {
+                            name: { type: Type.STRING },
+                            impact: { type: Type.STRING },
+                            techStack: {
+                              type: Type.ARRAY,
+                              items: { type: Type.STRING },
+                            },
+                          },
+                          required: ['name', 'impact', 'techStack'],
+                        },
+                      },
                     },
-                    required: ['name', 'impact', 'techStack'],
+                    required: ['fullName', 'targetRole', 'summary', 'coreSkills', 'projects'],
                   },
                 },
-              },
-              required: ['fullName', 'targetRole', 'summary', 'coreSkills', 'projects'],
-            },
-          },
-        });
-
-      const { result: primaryRes, modelUsed: initialModel } = await withModelFailover(
-        'gemini-3.1-flash-lite',
-        'gemini-4-hydrogen',
-        runExtraction
-      );
+              })
+          );
+        },
+        systemInstruction:
+          'Return strictly valid, compact JSON. Only state facts present in the provided sources. Never leave project impact empty.',
+        prompt: extractionPrompt,
+        jsonMode: true,
+        maxTokens: 1600,
+      });
 
       type ExtractedLinksShape = {
         fullName?: string;
@@ -752,29 +860,8 @@ async function createApp() {
         projects?: Array<{ name: string; impact?: string; techStack?: string[] }>;
       };
 
-      let finalModelUsed = initialModel;
-      let imported = safeParseJsonServer<ExtractedLinksShape>(primaryRes.text, {});
-
-      // If flash-lite returned truncated/unparseable JSON, cleanly fall back to gemini-4-hydrogen
-      if (
-        (!Array.isArray(imported.projects) || imported.projects.length === 0) &&
-        (!Array.isArray(imported.coreSkills) || imported.coreSkills.length === 0) &&
-        initialModel !== 'gemini-4-hydrogen'
-      ) {
-        try {
-          const retryRes = await runExtraction('gemini-4-hydrogen');
-          const retryParsed = safeParseJsonServer<ExtractedLinksShape>(retryRes.text, {});
-          if (
-            (retryParsed.projects && retryParsed.projects.length > 0) ||
-            (retryParsed.coreSkills && retryParsed.coreSkills.length > 0)
-          ) {
-            imported = retryParsed;
-            finalModelUsed = 'gemini-4-hydrogen';
-          }
-        } catch {
-          // Fall through to deterministic metadata fallback below
-        }
-      }
+      const finalModelUsed = initialModel;
+      const imported = safeParseJsonServer<ExtractedLinksShape>(primaryRawText, {});
 
       const resolvedSkills = Array.from(
         new Set([
@@ -878,7 +965,6 @@ async function createApp() {
         return;
       }
 
-      const ai = getAiClient();
       const resumeBlock = buildResumeContextBlock(resume);
       const briefInput = [
         clientTopic?.trim() ? `Client Topic: ${clientTopic.trim()}` : '',
@@ -889,13 +975,7 @@ async function createApp() {
         .filter(Boolean)
         .join('\n');
 
-      const { result: prepRes, modelUsed } = await withModelFailover(
-        'gemini-3.1-flash-lite',
-        'gemini-4-hydrogen',
-        (modelToUse) =>
-          ai.models.generateContent({
-            model: modelToUse,
-            contents: `Prepare a consulting call brief, hourly rate guidance, key advisory talking points, and a concise client/expert-network reply email.
+      const prepPrompt = `Prepare a consulting call brief, hourly rate guidance, key advisory talking points, and a concise client/expert-network reply email.
 
 Consultant Profile:
 ${resumeBlock}
@@ -906,43 +986,62 @@ ${briefInput}
 Rules:
 - Strictly reinforce non-confidentiality: rely only on public knowledge, open benchmarks, and independent consulting/OSS experience.
 - If the user's rate is blank, suggest a competitive USD hourly benchmark range suitable for technical cloud/MLOps/AI consulting. If a rate was provided, comment briefly on positioning it cleanly.
-- Make "replyDraft" polite, concise, direct, confirming non-confidentiality, stating availability for a 5-10 min scoping chat, and addressing hourly rate professionally.`,
-            config: {
-              thinkingConfig: {
-                thinkingLevel:
-                  modelToUse === 'gemini-3.1-flash-lite'
-                    ? ThinkingLevel.MINIMAL
-                    : ThinkingLevel.LOW,
-              },
-              ...(modelToUse === 'gemini-3.1-flash-lite' ? { maxOutputTokens: 1600 } : {}),
-              systemInstruction:
-                'Return strictly valid, compact JSON matching the schema for expert-network and technical consulting call preparation.',
-              responseMimeType: 'application/json',
-              responseSchema: {
-                type: Type.OBJECT,
-                properties: {
-                  clientTopic: { type: Type.STRING },
-                  targetCompanies: { type: Type.STRING },
-                  recommendedRateRange: { type: Type.STRING },
-                  advisorSummary: { type: Type.STRING },
-                  prepTalkingPoints: {
-                    type: Type.ARRAY,
-                    items: { type: Type.STRING },
+- Make "replyDraft" polite, concise, direct, confirming non-confidentiality, stating availability for a 5-10 min scoping chat, and addressing hourly rate professionally.
+- Return strictly valid JSON with keys: clientTopic, targetCompanies, recommendedRateRange, advisorSummary, prepTalkingPoints (string[]), replyDraft.`;
+
+      const { text: rawPrepText, modelUsed } = await runTextWithGeminiOrFallback({
+        geminiFn: () => {
+          const ai = getAiClient();
+          return withModelFailover(
+            'gemini-3.1-flash-lite',
+            'gemini-4-hydrogen',
+            (modelToUse) =>
+              ai.models.generateContent({
+                model: modelToUse,
+                contents: prepPrompt,
+                config: {
+                  thinkingConfig: {
+                    thinkingLevel:
+                      modelToUse === 'gemini-3.1-flash-lite'
+                        ? ThinkingLevel.MINIMAL
+                        : ThinkingLevel.LOW,
                   },
-                  replyDraft: { type: Type.STRING },
+                  ...(modelToUse === 'gemini-3.1-flash-lite' ? { maxOutputTokens: 1600 } : {}),
+                  systemInstruction:
+                    'Return strictly valid, compact JSON matching the schema for expert-network and technical consulting call preparation.',
+                  responseMimeType: 'application/json',
+                  responseSchema: {
+                    type: Type.OBJECT,
+                    properties: {
+                      clientTopic: { type: Type.STRING },
+                      targetCompanies: { type: Type.STRING },
+                      recommendedRateRange: { type: Type.STRING },
+                      advisorSummary: { type: Type.STRING },
+                      prepTalkingPoints: {
+                        type: Type.ARRAY,
+                        items: { type: Type.STRING },
+                      },
+                      replyDraft: { type: Type.STRING },
+                    },
+                    required: [
+                      'clientTopic',
+                      'targetCompanies',
+                      'recommendedRateRange',
+                      'advisorSummary',
+                      'prepTalkingPoints',
+                      'replyDraft',
+                    ],
+                  },
                 },
-                required: [
-                  'clientTopic',
-                  'targetCompanies',
-                  'recommendedRateRange',
-                  'advisorSummary',
-                  'prepTalkingPoints',
-                  'replyDraft',
-                ],
-              },
-            },
-          })
-      );
+              })
+          );
+        },
+        systemInstruction:
+          'Return strictly valid, compact JSON for expert-network and technical consulting call preparation.',
+        prompt: prepPrompt,
+        jsonMode: true,
+        maxTokens: 1600,
+      });
 
       const parsed = safeParseJsonServer<{
         clientTopic?: string;
@@ -951,7 +1050,7 @@ Rules:
         advisorSummary?: string;
         prepTalkingPoints?: string[];
         replyDraft?: string;
-      }>(prepRes.text, {});
+      }>(rawPrepText, {});
 
       res.json({
         prep: {
@@ -1024,7 +1123,6 @@ Rules:
         return;
       }
 
-      const ai = getAiClient();
       const resumeBlock = buildResumeContextBlock(resume);
       const promptText = `Extract structured interview tailoring data from this Job Description.${
         jobTitle?.trim() ? ` Target Title hint: ${jobTitle.trim()}.` : ''
@@ -1037,8 +1135,10 @@ Rules:
 - Keep "mustHaveSkills" to 6–14 crisp technology/domain names directly requested by the role.
 - Keep "keyResponsibilities" to 3–5 concise action bullets.
 - Set "focusSummary" to 1–2 sentences advising how the candidate should angle their stories and system design examples for this role.
-- Set "extractedText" to a clean, plain-text, human-readable version of the job description (max 4500 chars; no markdown code blocks).`;
+- Set "extractedText" to a clean, plain-text, human-readable version of the job description (max 4500 chars; no markdown code blocks).
+- Return strictly valid JSON with keys: jobTitle, companyName, mustHaveSkills, keyResponsibilities, focusSummary, extractedText.`;
 
+      const textContents = `${promptText}\n\nJob Description Source:\n${combinedText.slice(0, 10000)}`;
       const contents = fileBase64
         ? {
             parts: [
@@ -1051,53 +1151,63 @@ Rules:
               { text: promptText },
             ],
           }
-        : `${promptText}\n\nJob Description Source:\n${combinedText.slice(0, 10000)}`;
+        : textContents;
 
-      const { result: jdRes, modelUsed } = await withModelFailover(
-        'gemini-3.1-flash-lite',
-        'gemini-4-hydrogen',
-        (modelToUse) =>
-          ai.models.generateContent({
-            model: modelToUse,
-            contents,
-            config: {
-              thinkingConfig: {
-                thinkingLevel:
-                  modelToUse === 'gemini-3.1-flash-lite'
-                    ? ThinkingLevel.MINIMAL
-                    : ThinkingLevel.LOW,
-              },
-              ...(modelToUse === 'gemini-3.1-flash-lite' ? { maxOutputTokens: 1800 } : {}),
-              systemInstruction:
-                'Return strictly valid JSON matching the schema. Extract only factual requirements from the provided job description.',
-              responseMimeType: 'application/json',
-              responseSchema: {
-                type: Type.OBJECT,
-                properties: {
-                  jobTitle: { type: Type.STRING },
-                  companyName: { type: Type.STRING },
-                  mustHaveSkills: {
-                    type: Type.ARRAY,
-                    items: { type: Type.STRING },
+      const { text: rawJdText, modelUsed } = await runTextWithGeminiOrFallback({
+        geminiFn: () => {
+          const ai = getAiClient();
+          return withModelFailover(
+            'gemini-3.1-flash-lite',
+            'gemini-4-hydrogen',
+            (modelToUse) =>
+              ai.models.generateContent({
+                model: modelToUse,
+                contents,
+                config: {
+                  thinkingConfig: {
+                    thinkingLevel:
+                      modelToUse === 'gemini-3.1-flash-lite'
+                        ? ThinkingLevel.MINIMAL
+                        : ThinkingLevel.LOW,
                   },
-                  keyResponsibilities: {
-                    type: Type.ARRAY,
-                    items: { type: Type.STRING },
+                  ...(modelToUse === 'gemini-3.1-flash-lite' ? { maxOutputTokens: 1800 } : {}),
+                  systemInstruction:
+                    'Return strictly valid JSON matching the schema. Extract only factual requirements from the provided job description.',
+                  responseMimeType: 'application/json',
+                  responseSchema: {
+                    type: Type.OBJECT,
+                    properties: {
+                      jobTitle: { type: Type.STRING },
+                      companyName: { type: Type.STRING },
+                      mustHaveSkills: {
+                        type: Type.ARRAY,
+                        items: { type: Type.STRING },
+                      },
+                      keyResponsibilities: {
+                        type: Type.ARRAY,
+                        items: { type: Type.STRING },
+                      },
+                      focusSummary: { type: Type.STRING },
+                      extractedText: { type: Type.STRING },
+                    },
+                    required: [
+                      'jobTitle',
+                      'companyName',
+                      'mustHaveSkills',
+                      'keyResponsibilities',
+                      'focusSummary',
+                    ],
                   },
-                  focusSummary: { type: Type.STRING },
-                  extractedText: { type: Type.STRING },
                 },
-                required: [
-                  'jobTitle',
-                  'companyName',
-                  'mustHaveSkills',
-                  'keyResponsibilities',
-                  'focusSummary',
-                ],
-              },
-            },
-          })
-      );
+              })
+          );
+        },
+        systemInstruction:
+          'Return strictly valid JSON. Extract only factual requirements from the provided job description.',
+        prompt: !fileBase64 ? textContents : undefined,
+        jsonMode: true,
+        maxTokens: 1800,
+      });
 
       const parsed = safeParseJsonServer<{
         jobTitle?: string;
@@ -1106,7 +1216,7 @@ Rules:
         keyResponsibilities?: string[];
         focusSummary?: string;
         extractedText?: string;
-      }>(jdRes.text, {});
+      }>(rawJdText, {});
 
       res.json({
         jobDescription: {
@@ -1135,7 +1245,7 @@ Rules:
     }
   });
 
-  // 2. Automatic Question Detection from Rolling Audio Transcript (gemini-3.1-flash-lite)
+  // 2. Automatic Question Detection from Rolling Audio Transcript (gemini-3.1-flash-lite + Groq/OpenAI fallback)
   app.post('/api/interview/detect-question', async (req, res) => {
     try {
       const { transcriptWindow, recentlyAnswered } = req.body as {
@@ -1148,45 +1258,57 @@ Rules:
         return;
       }
 
-      const ai = getAiClient();
-      const { result: response } = await withModelFailover(
-        'gemini-3.1-flash-lite',
-        'gemini-4-hydrogen',
-        (modelToUse) =>
-          ai.models.generateContent({
-            model: modelToUse,
-            contents: `Analyze this live interviewer speech transcript window and determine if the interviewer has just asked or prompted a new substantive interview question (technical coding, behavioral, or system design) that is NOT in the already-answered list.\n\nAlready answered:\n${JSON.stringify(
-              recentlyAnswered || []
-            )}\n\nLatest transcript window:\n"${transcriptWindow.slice(-1600)}"`,
-            config: {
-              thinkingConfig: {
-                thinkingLevel:
-                  modelToUse === 'gemini-3.1-flash-lite'
-                    ? ThinkingLevel.MINIMAL
-                    : ThinkingLevel.LOW,
-              },
-              ...(modelToUse === 'gemini-3.1-flash-lite' ? { maxOutputTokens: 120 } : {}),
-              systemInstruction:
-                'Be conservative against filler chatter ("okay", "sounds good", "can you hear me?"). Only flag hasNewQuestion=true when a real interview question or technical prompt is clear and complete.',
-              responseMimeType: 'application/json',
-              responseSchema: {
-                type: Type.OBJECT,
-                properties: {
-                  hasNewQuestion: { type: Type.BOOLEAN },
-                  question: { type: Type.STRING },
-                  category: { type: Type.STRING },
+      const detectPrompt = `Analyze this live interviewer speech transcript window and determine if the interviewer has just asked or prompted a new substantive interview question (technical coding, behavioral, or system design) that is NOT in the already-answered list. Return JSON with keys: hasNewQuestion (boolean), question (string), category (string).\n\nAlready answered:\n${JSON.stringify(
+        recentlyAnswered || []
+      )}\n\nLatest transcript window:\n"${transcriptWindow.slice(-1600)}"`;
+
+      const fallbackCount = getConfiguredFallbackProviders().length;
+      const { text: rawDetectText } = await runTextWithGeminiOrFallback({
+        geminiFn: () => {
+          const ai = getAiClient();
+          return withModelFailover(
+            'gemini-3.1-flash-lite',
+            'gemini-4-hydrogen',
+            (modelToUse) =>
+              ai.models.generateContent({
+                model: modelToUse,
+                contents: detectPrompt,
+                config: {
+                  thinkingConfig: {
+                    thinkingLevel:
+                      modelToUse === 'gemini-3.1-flash-lite'
+                        ? ThinkingLevel.MINIMAL
+                        : ThinkingLevel.LOW,
+                  },
+                  ...(modelToUse === 'gemini-3.1-flash-lite' ? { maxOutputTokens: 120 } : {}),
+                  systemInstruction:
+                    'Be conservative against filler chatter ("okay", "sounds good", "can you hear me?"). Only flag hasNewQuestion=true when a real interview question or technical prompt is clear and complete.',
+                  responseMimeType: 'application/json',
+                  responseSchema: {
+                    type: Type.OBJECT,
+                    properties: {
+                      hasNewQuestion: { type: Type.BOOLEAN },
+                      question: { type: Type.STRING },
+                      category: { type: Type.STRING },
+                    },
+                  },
                 },
-              },
-            },
-          }),
-        { attemptTimeoutMs: 5500 }
-      );
+              }),
+            { attemptTimeoutMs: fallbackCount > 0 ? 4500 : 5500 }
+          );
+        },
+        systemInstruction:
+          'Be conservative against filler chatter. Return JSON {hasNewQuestion, question, category}. Only flag hasNewQuestion=true when a real interview question is complete.',
+        prompt: detectPrompt,
+        jsonMode: true,
+        maxTokens: 150,
+      });
 
       const parsed = safeParseJsonServer<{
         hasNewQuestion?: boolean;
         question?: string;
         category?: string;
-      }>(response.text, { hasNewQuestion: false });
+      }>(rawDetectText, { hasNewQuestion: false });
       res.json(parsed);
     } catch (err) {
       const { status, message } = formatGeminiError(err);
@@ -1244,7 +1366,6 @@ function safeParseJsonServer<T>(raw: string | undefined, fallback: T): T {
         return;
       }
 
-      const ai = getAiClient();
       const resolvedCategory = resolveCoachingCategory(mode, question, engagementType);
       const resumeBlock = buildResumeContextBlock(resume, { compact: true });
       const consultingBlock =
@@ -1296,34 +1417,59 @@ ${categoryInstructions}`;
       const primaryModel = deepThinking ? 'gemini-4-hydrogen' : 'gemini-3.1-flash-lite';
       const fallbackModel = deepThinking ? 'gemini-3.1-flash-lite' : 'gemini-4-hydrogen';
 
-      const { result: response, modelUsed } = await withModelFailover(
-        primaryModel,
-        fallbackModel,
-        (modelToUse) =>
-          ai.models.generateContent({
-            model: modelToUse,
-            contents: promptText,
-            config: {
-              ...(deepThinking && modelToUse === 'gemini-4-hydrogen'
-                ? { thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH } }
-                : modelToUse === 'gemini-3.1-flash-lite'
-                ? {
-                    thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
-                    maxOutputTokens: 1500,
-                  }
-                : { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }),
-              systemInstruction:
-                'You are Kestrel, a low-latency interview teleprompter. Output ONLY valid, compact JSON matching the requested fields. Never loop or emit trailing whitespace.',
-              responseMimeType: 'application/json',
-            },
-          }),
-        {
-          attemptTimeoutMs: deepThinking ? 12000 : 8000,
-          fallbackTimeoutMs: 12000,
-        }
-      );
+      const reqAbort = new AbortController();
+      res.on('close', () => {
+        if (!res.writableFinished) reqAbort.abort();
+      });
 
-      const payload = safeParseJsonServer<Record<string, unknown>>(response.text, {
+      const hasExternalFallback = getConfiguredFallbackProviders().length > 0;
+      const { text: rawAnswerText, modelUsed } = await runTextWithGeminiOrFallback({
+        geminiFn: () => {
+          const ai = getAiClient();
+          return withModelFailover(
+            primaryModel,
+            fallbackModel,
+            (modelToUse, signal) =>
+              ai.models.generateContent({
+                model: modelToUse,
+                contents: promptText,
+                config: {
+                  abortSignal: signal,
+                  ...(deepThinking && modelToUse === 'gemini-4-hydrogen'
+                    ? { thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH } }
+                    : modelToUse === 'gemini-3.1-flash-lite'
+                    ? {
+                        thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+                        maxOutputTokens: 1500,
+                      }
+                    : { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }),
+                  systemInstruction:
+                    'You are Kestrel, a low-latency interview teleprompter. Output ONLY valid, compact JSON matching the requested fields. Never loop or emit trailing whitespace.',
+                  responseMimeType: 'application/json',
+                },
+              }),
+            {
+              attemptTimeoutMs: hasExternalFallback
+                ? deepThinking
+                  ? 9000
+                  : 5500
+                : deepThinking
+                ? 12000
+                : 8000,
+              fallbackTimeoutMs: hasExternalFallback ? 5500 : 12000,
+              externalSignal: reqAbort.signal,
+            }
+          );
+        },
+        systemInstruction:
+          'You are Kestrel, a low-latency interview teleprompter. Output ONLY valid, compact JSON matching the requested fields.',
+        prompt: promptText,
+        jsonMode: true,
+        maxTokens: deepThinking ? 2000 : 1400,
+        externalSignal: reqAbort.signal,
+      });
+
+      const payload = safeParseJsonServer<Record<string, unknown>>(rawAnswerText, {
         question,
         category: resolvedCategory,
         spokenAnswer:
@@ -1342,7 +1488,7 @@ ${categoryInstructions}`;
     }
   });
 
-  // 3b. Real-Time Streaming Teleprompter Answer (SSE) — delivers opening spoken words in ~1-2s
+  // 3b. Real-Time Streaming Teleprompter Answer (SSE) — Gemini primary with Groq -> OpenAI instant fallback
   app.post('/api/interview/answer-stream', async (req, res) => {
     const {
       question,
@@ -1375,9 +1521,11 @@ ${categoryInstructions}`;
     res.flushHeaders?.();
 
     let clientClosed = false;
+    const reqAbortController = new AbortController();
     res.on('close', () => {
       if (!res.writableFinished) {
         clientClosed = true;
+        reqAbortController.abort();
       }
     });
 
@@ -1397,7 +1545,6 @@ ${categoryInstructions}`;
     }, 2500);
 
     try {
-      const ai = getAiClient();
       const isConsulting = engagementType === 'consulting';
       const resolvedCategory = resolveCoachingCategory(mode, question, engagementType);
       const resumeBlock = buildResumeContextBlock(resume, { compact: true });
@@ -1415,7 +1562,17 @@ ${categoryInstructions}`;
       const primaryModel = deepThinking ? 'gemini-4-hydrogen' : 'gemini-3.1-flash-lite';
       const fallbackModel = deepThinking ? 'gemini-3.1-flash-lite' : 'gemini-4-hydrogen';
 
-      const spokenPrompt = `${isConsulting ? 'Client / Analyst Question' : 'Interviewer Question'}: "${question}"
+      const categoryInstructions =
+        resolvedCategory === 'technical'
+          ? `Optionally include "codeSnippet": { "language": "typescript|python", "code": "...concise <14 lines...", "complexity": "Time: O(...) · Space: O(...)" } ONLY if code/syntax clarifies the answer.`
+          : resolvedCategory === 'behavioral'
+          ? `Include "starBreakdown": { "situation": "...", "task": "...", "action": "...", "result": "..." } referencing the candidate resume.`
+          : resolvedCategory === 'system_design'
+          ? `Include "architectureDiagram": { "title": "...", "nodes": [{ "id": "n1", "label": "...", "tier": "client|edge|service|async|data", "detail": "short" }], "edges": [{ "from": "n1", "to": "n2", "label": "short" }] } with 5 nodes and 4-5 edges.`
+          : 'Do NOT include codeSnippet, starBreakdown, or architectureDiagram unless essential—just concise keyBullets and coachingTips.';
+
+      // Single-stream prompt: delivers spoken answer FIRST (~0.5-1s TTFT), then compact <<<META>>> JSON in the same API call
+      const unifiedPrompt = `${isConsulting ? 'Client / Analyst Question' : 'Interviewer Question'}: "${question}"
 Category: ${resolvedCategory}
 Engagement Mode: ${isConsulting ? 'Consulting / Expert Advisory Call' : 'Job Interview'}
 ${isConsulting ? 'Consultant Background (Portfolio & GitHub)' : 'Candidate Context (Resume, GitHub & Portfolio)'}:
@@ -1423,157 +1580,225 @@ ${resumeBlock}${consultingBlock ? `\n\nActive Consulting Call Brief:\n${consulti
         jdBlock ? `\n\nTarget Job Description:\n${jdBlock}` : ''
       }${recentContext}
 
-${
-  isConsulting
-    ? 'Write ONLY the natural, peer-to-peer first-person spoken advisory response (85-125 words) for a live consulting teleprompter. Deliver objective architectural, market, vendor, and cost/latency trade-offs grounded in public facts and independent hands-on experience. Never fabricate non-public insider metrics. Start immediately with the direct answer—no preamble, no markdown, no bullet points.'
-    : "Write ONLY the natural, first-person spoken answer (85-120 words) that the candidate can read smoothly aloud on a teleprompter. Cite matching projects or skills from Candidate Context and align framing to Target Job Description requirements when relevant; if the question goes beyond the candidate's listed experience, answer cleanly with strong engineering principles without inventing fake personal projects. Start immediately with the direct answer—no preamble, no markdown, no bullet points."
-}`;
+Output format (follow strictly in ONE response):
+1. First, write ONLY the natural first-person spoken ${
+        isConsulting ? 'advisory response (85-120 words)' : 'interview answer (85-115 words)'
+      } to read aloud immediately on a teleprompter. Start directly with the answer—no preamble, no headings, no markdown, no bullets. ${
+        isConsulting
+          ? 'Ground trade-offs in public facts and experience without disclosing confidential client/employer details.'
+          : "Cite matching projects/skills from Candidate Context and align framing with Target Job Description when relevant without fabricating experience."
+      }
+2. Immediately on a new line after the spoken answer, print the exact delimiter:
+${META_MARKER}
+3. Right after ${META_MARKER}, output ONE compact valid JSON object with:
+- "keyBullets": array of 3 short strings (<= 10 words each)
+- "coachingTips": array of 1-2 short strings
+- ${categoryInstructions}`;
 
-      const categoryInstructions =
-        resolvedCategory === 'technical'
-          ? `Include "codeSnippet": { "language": "typescript", "code": "...concise <20 lines...", "complexity": "Time: O(...) · Space: O(...)" }.`
-          : resolvedCategory === 'behavioral'
-          ? `Include "starBreakdown": { "situation": "...", "task": "...", "action": "...", "result": "..." } referencing the candidate resume.`
-          : resolvedCategory === 'system_design'
-          ? `Include "architectureDiagram": { "title": "...", "nodes": [{ "id": "n1", "label": "...", "tier": "client|edge|service|async|data", "detail": "short" }], "edges": [{ "from": "n1", "to": "n2", "label": "short" }] } with 5 nodes and 4-5 edges.`
-          : 'Do NOT include codeSnippet, starBreakdown, or architectureDiagram unless directly essential—just focus on crisp strategic advisory keyBullets and coachingTips.';
+      const systemPrompt = isConsulting
+        ? 'You are Kestrel, an ultra-low-latency live consulting teleprompter. Emit spoken prose first, then <<<META>>> JSON.'
+        : 'You are Kestrel, an ultra-low-latency live interview teleprompter. Emit clean spoken first-person prose first, then <<<META>>> JSON.';
 
-      // Minimal ~150-token context for cues/diagrams
-      const miniMetaContext = [
-        resume?.targetRole ? `Role: ${resume.targetRole}` : '',
-        resume?.coreSkills?.length ? `Skills: ${resume.coreSkills.slice(0, 8).join(', ')}` : '',
-        resume?.projects?.length
-          ? `Projects: ${resume.projects
-              .slice(0, 3)
-              .map((p) => p.name)
-              .join(', ')}`
-          : '',
-        !isConsulting && jobDescription?.jobTitle
-          ? `Target JD: ${jobDescription.jobTitle}${
-              jobDescription.companyName ? ` @ ${jobDescription.companyName}` : ''
-            }`
-          : '',
-        isConsulting && consultingBrief?.targetCompanies
-          ? `Vendors: ${consultingBrief.targetCompanies}`
-          : '',
-      ]
-        .filter(Boolean)
-        .join(' | ');
+      const fallbackProviders = getConfiguredFallbackProviders();
+      const hasExternalFallback = fallbackProviders.length > 0;
+      let fullSpoken = '';
+      let rawMeta = '';
+      let finalModelUsed = primaryModel;
+      let geminiSucceeded = false;
+      let lastGeminiErr: unknown = null;
 
-      // Open stream AND consume until first non-empty text token inside bounded timeout so empty/stalled streams fail over rapidly
-      const streamSession = await withModelFailover(
-        primaryModel,
-        fallbackModel,
-        async (modelToUse) => {
-          const stream = await ai.models.generateContentStream({
-            model: modelToUse,
-            contents: spokenPrompt,
-            config: {
-              ...(deepThinking && modelToUse === 'gemini-4-hydrogen'
-                ? { thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH } }
-                : modelToUse === 'gemini-3.1-flash-lite'
-                ? {
-                    thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
-                    maxOutputTokens: 300,
+      if (hasGeminiKey()) {
+        try {
+          const ai = getAiClient();
+          const streamSession = await withModelFailover(
+            primaryModel,
+            fallbackModel,
+            async (modelToUse, attemptSignal) => {
+              const parser = new DelimitedStreamParser(META_MARKER);
+              const combinedController = new AbortController();
+              const abortBoth = () => combinedController.abort();
+              if (reqAbortController.signal.aborted || attemptSignal.aborted) {
+                combinedController.abort();
+              } else {
+                reqAbortController.signal.addEventListener('abort', abortBoth, { once: true });
+                attemptSignal.addEventListener('abort', abortBoth, { once: true });
+              }
+
+              const stream = await ai.models.generateContentStream({
+                model: modelToUse,
+                contents: unifiedPrompt,
+                config: {
+                  abortSignal: combinedController.signal,
+                  ...(deepThinking && modelToUse === 'gemini-4-hydrogen'
+                    ? { thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH } }
+                    : modelToUse === 'gemini-3.1-flash-lite'
+                    ? {
+                        thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+                        maxOutputTokens: 780,
+                      }
+                    : { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }),
+                  systemInstruction: systemPrompt,
+                },
+              });
+
+              const iter = stream[Symbol.asyncIterator]();
+              let initialSpoken = '';
+              while (true) {
+                const step = await iter.next();
+                if (step.done) break;
+                const delta = step.value?.text || '';
+                if (delta) {
+                  initialSpoken += parser.push(delta);
+                  if (initialSpoken.length > 0) {
+                    break;
                   }
-                : { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }),
-              systemInstruction: isConsulting
-                ? 'You are Kestrel, an ultra-low-latency live consulting teleprompter helping an independent Cloud/MLOps/AI consultant deliver authoritative, NDA-safe advisory responses aloud.'
-                : 'You are Kestrel, an ultra-low-latency live interview teleprompter. Speak in clean, conversational first-person prose ready to be read aloud immediately.',
+                }
+              }
+
+              if (!initialSpoken) {
+                const flushed = parser.finish();
+                initialSpoken = flushed.remainingSpoken;
+                if (!initialSpoken) {
+                  throw new Error(`Empty response stream from ${modelToUse}`);
+                }
+                return {
+                  iter,
+                  parser,
+                  initialSpoken,
+                  alreadyFinished: true,
+                  preParsedMeta: flushed.rawMeta,
+                };
+              }
+              return { iter, parser, initialSpoken, alreadyFinished: false, preParsedMeta: '' };
             },
-          });
-          const iter = stream[Symbol.asyncIterator]();
-          let firstNonEmpty = '';
-          while (true) {
-            const step = await iter.next();
-            if (step.done) break;
-            const txt = step.value?.text || '';
-            if (txt) {
-              firstNonEmpty = txt;
-              break;
-            }
-          }
-          if (!firstNonEmpty) {
-            throw new Error(`Empty response stream from ${modelToUse}`);
-          }
-          return { iter, firstNonEmpty };
-        },
-        {
-          attemptTimeoutMs: deepThinking ? 11000 : 6500,
-          fallbackTimeoutMs: 10000,
-          onFailover: (_from, to) => {
-            sendEvent('ping', { stage: `switching_${to}` });
-          },
-        }
-      );
-
-      if (clientClosed) {
-        if (!res.writableEnded) res.end();
-        return;
-      }
-
-      // Emit first token immediately before starting background cues
-      let fullSpoken = streamSession.result.firstNonEmpty;
-      sendEvent('chunk', { text: fullSpoken });
-
-      // Launch background metadata cues AFTER chunk #1 is delivered to eliminate t=0 API contention
-      const metaPromise = withModelFailover(
-        'gemini-3.1-flash-lite',
-        'gemini-4-hydrogen',
-        (modelToUse) =>
-          ai.models.generateContent({
-            model: modelToUse,
-            contents: `Question: "${question}"\nCategory: ${resolvedCategory}\nMode: ${
-              isConsulting ? 'Consulting Advisory' : 'Job Interview'
-            }\n${miniMetaContext ? `Profile: ${miniMetaContext}\n` : ''}\nReturn compact JSON with:\n- "keyBullets": 3-4 short strings (<= 10 words each)\n- "coachingTips": 1-2 short strings\n${categoryInstructions}`,
-            config: {
-              thinkingConfig: {
-                thinkingLevel:
-                  modelToUse === 'gemini-3.1-flash-lite'
-                    ? ThinkingLevel.MINIMAL
-                    : ThinkingLevel.LOW,
+            {
+              attemptTimeoutMs: hasExternalFallback
+                ? deepThinking
+                  ? 8500
+                  : 5500
+                : deepThinking
+                ? 11000
+                : 7500,
+              fallbackTimeoutMs: hasExternalFallback ? 5500 : 11000,
+              externalSignal: reqAbortController.signal,
+              onFailover: (_from, to) => {
+                sendEvent('ping', { stage: `switching_${to}` });
               },
-              ...(modelToUse === 'gemini-3.1-flash-lite' ? { maxOutputTokens: 700 } : {}),
-              systemInstruction:
-                'Return ONLY compact valid JSON with the requested cues and optional technical/STAR/diagram artifact.',
-              responseMimeType: 'application/json',
-            },
-          }),
-        { attemptTimeoutMs: 6500, fallbackTimeoutMs: 8000 }
-      ).catch(() => null);
+            }
+          );
 
-      for await (const chunk of {
-        [Symbol.asyncIterator]: () => streamSession.result.iter,
-      }) {
-        if (clientClosed) break;
-        const textPart = chunk.text || '';
-        if (textPart) {
-          fullSpoken += textPart;
-          sendEvent('chunk', { text: textPart });
+          clearInterval(pingTimer);
+          if (clientClosed) {
+            if (!res.writableEnded) res.end();
+            return;
+          }
+
+          finalModelUsed = streamSession.modelUsed;
+          const activeParser = streamSession.result.parser;
+          fullSpoken = streamSession.result.initialSpoken;
+          sendEvent('chunk', { text: fullSpoken });
+
+          rawMeta = streamSession.result.preParsedMeta;
+          if (!streamSession.result.alreadyFinished) {
+            for await (const chunk of {
+              [Symbol.asyncIterator]: () => streamSession.result.iter,
+            }) {
+              if (clientClosed) break;
+              const textPart = chunk.text || '';
+              if (textPart) {
+                const safeSpoken = activeParser.push(textPart);
+                if (safeSpoken) {
+                  fullSpoken += safeSpoken;
+                  sendEvent('chunk', { text: safeSpoken });
+                }
+              }
+            }
+            if (clientClosed) {
+              if (!res.writableEnded) res.end();
+              return;
+            }
+            const tail = activeParser.finish();
+            if (tail.remainingSpoken) {
+              fullSpoken += tail.remainingSpoken;
+              sendEvent('chunk', { text: tail.remainingSpoken });
+            }
+            rawMeta = tail.rawMeta;
+          }
+          geminiSucceeded = true;
+        } catch (geminiErr) {
+          if (clientClosed || !shouldTriggerProviderFallback(geminiErr, reqAbortController.signal)) {
+            throw geminiErr;
+          }
+          lastGeminiErr = geminiErr;
+        }
+      } else {
+        lastGeminiErr = new Error('GEMINI_API_KEY is not configured in the environment.');
+      }
+
+      if (!geminiSucceeded && !clientClosed) {
+        if (!hasExternalFallback) {
+          throw lastGeminiErr ?? new Error('GEMINI_API_KEY is not configured in the environment.');
+        }
+
+        sendEvent('ping', { stage: `fallback_${fallbackProviders[0].id}` });
+        const fbStream = await streamWithOpenAiCompatibleFallback({
+          systemInstruction: systemPrompt,
+          prompt: unifiedPrompt,
+          maxTokens: deepThinking ? 1150 : 850,
+          firstTokenTimeoutMs: 9000,
+          externalSignal: reqAbortController.signal,
+          providers: fallbackProviders,
+        });
+
+        clearInterval(pingTimer);
+        if (clientClosed) {
+          if (!res.writableEnded) res.end();
+          return;
+        }
+
+        finalModelUsed = fbStream.modelUsed;
+        const fbParser = new DelimitedStreamParser(META_MARKER);
+        const initialSpoken = fbParser.push(fbStream.firstDelta);
+        if (initialSpoken) {
+          fullSpoken += initialSpoken;
+          sendEvent('chunk', { text: initialSpoken });
+        }
+
+        for await (const delta of fbStream.rest) {
+          if (clientClosed) break;
+          const safeSpoken = fbParser.push(delta);
+          if (safeSpoken) {
+            fullSpoken += safeSpoken;
+            sendEvent('chunk', { text: safeSpoken });
+          }
+        }
+        if (clientClosed) {
+          if (!res.writableEnded) res.end();
+          return;
+        }
+
+        const tail = fbParser.finish();
+        if (tail.remainingSpoken) {
+          fullSpoken += tail.remainingSpoken;
+          sendEvent('chunk', { text: tail.remainingSpoken });
+        }
+        rawMeta = tail.rawMeta;
+        if (!fullSpoken.trim()) {
+          throw new Error(`Empty response stream from ${finalModelUsed}`);
         }
       }
 
-      if (clientClosed) {
-        if (!res.writableEnded) res.end();
-        return;
-      }
-
-      // Signal immediately that spoken words are complete so HUD never blocks waiting on background diagrams
+      const cleanSpoken = fullSpoken.trim();
       sendEvent('spoken_done', {
         question,
         category: resolvedCategory,
-        spokenAnswer: fullSpoken.trim(),
-        modelUsed: streamSession.modelUsed,
+        spokenAnswer: cleanSpoken,
+        modelUsed: finalModelUsed,
         deepThinking,
       });
 
-      // Bound background enrichment wait to max 3s after spoken stream completes
-      const metaRes = await Promise.race([
-        metaPromise,
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), 3000)),
-      ]);
-      const metaJson = metaRes
-        ? safeParseJsonServer<Record<string, unknown>>(metaRes.result.text, {})
+      const metaJson = rawMeta
+        ? safeParseJsonServer<Record<string, unknown>>(rawMeta, {})
         : {};
 
       sendEvent('done', {
@@ -1581,13 +1806,17 @@ ${
           ...metaJson,
           question,
           category: resolvedCategory,
-          spokenAnswer: fullSpoken.trim(),
+          spokenAnswer: cleanSpoken,
         },
-        modelUsed: streamSession.modelUsed,
+        modelUsed: finalModelUsed,
         deepThinking,
       });
       if (!res.writableEnded) res.end();
     } catch (err) {
+      if (clientClosed || (err instanceof Error && err.name === 'AbortError')) {
+        if (!res.writableEnded) res.end();
+        return;
+      }
       const { message } = formatGeminiError(err);
       sendEvent('error', { error: message });
       if (!res.writableEnded) res.end();
@@ -1596,7 +1825,7 @@ ${
     }
   });
 
-  // 4. Audio Transcription Endpoint using gemini-3.5-transcribe
+  // 4. Audio Transcription Endpoint using gemini-3.5-transcribe with Groq/OpenAI Whisper fallback
   app.post('/api/interview/transcribe', async (req, res) => {
     try {
       const { audioBase64, mimeType = 'audio/webm' } = req.body as {
@@ -1609,33 +1838,56 @@ ${
         return;
       }
 
-      const ai = getAiClient('v1beta');
-      const { result: response, modelUsed } = await withModelFailover(
-        'gemini-3.5-transcribe',
-        'gemini-3.1-flash-lite',
-        (modelToUse) =>
-          ai.models.generateContent({
-            model: modelToUse,
-            contents: {
-              parts: [
-                {
-                  inlineData: {
-                    mimeType,
-                    data: audioBase64,
-                  },
+      let lastGeminiErr: unknown = null;
+      if (hasGeminiKey()) {
+        try {
+          const ai = getAiClient('v1beta');
+          const { result: response, modelUsed } = await withModelFailover(
+            'gemini-3.5-transcribe',
+            'gemini-3.1-flash-lite',
+            (modelToUse) =>
+              ai.models.generateContent({
+                model: modelToUse,
+                contents: {
+                  parts: [
+                    {
+                      inlineData: {
+                        mimeType,
+                        data: audioBase64,
+                      },
+                    },
+                    {
+                      text: 'Transcribe the spoken audio accurately with clean punctuation. Return only the spoken words.',
+                    },
+                  ],
                 },
-                {
-                  text: 'Transcribe the spoken audio accurately with clean punctuation. Return only the spoken words.',
-                },
-              ],
-            },
-          })
-      );
+              })
+          );
 
-      res.json({
-        transcript: (response.text || '').trim(),
-        modelUsed,
-      });
+          res.json({
+            transcript: (response.text || '').trim(),
+            modelUsed,
+          });
+          return;
+        } catch (err) {
+          lastGeminiErr = err;
+        }
+      } else {
+        lastGeminiErr = new Error('GEMINI_API_KEY is not configured in the environment.');
+      }
+
+      const fallbackProviders = getConfiguredFallbackProviders();
+      if (fallbackProviders.length > 0 && shouldTriggerProviderFallback(lastGeminiErr)) {
+        const fb = await transcribeWithFallbackProviders({
+          audioBase64,
+          mimeType,
+          providers: fallbackProviders,
+        });
+        res.json(fb);
+        return;
+      }
+
+      throw lastGeminiErr;
     } catch (err) {
       const { status, message } = formatGeminiError(err);
       res.status(status).json({ error: message });
@@ -1668,7 +1920,6 @@ ${
         return;
       }
 
-      const ai = getAiClient();
       const isConsulting = engagementType === 'consulting';
       const primaryModel = deepThinking ? 'gemini-4-hydrogen' : 'gemini-3.1-flash-lite';
       const fallbackModel = deepThinking ? 'gemini-3.1-flash-lite' : 'gemini-4-hydrogen';
@@ -1680,38 +1931,64 @@ ${
         role: m.role === 'assistant' ? 'model' : 'user',
         parts: [{ text: m.text }],
       }));
+      const openAiMessages: ChatTurnMessage[] = [
+        ...history.slice(-14).map((m) => ({
+          role: m.role === 'assistant' ? ('assistant' as const) : ('user' as const),
+          content: m.text,
+        })),
+        { role: 'user', content: message },
+      ];
 
-      const { result: response, modelUsed } = await withModelFailover(
-        primaryModel,
-        fallbackModel,
-        async (modelToUse) => {
-          const chat = ai.chats.create({
-            model: modelToUse,
-            history: chatHistory,
-            config: {
-              ...(deepThinking && modelToUse === 'gemini-4-hydrogen'
-                ? { thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH } }
-                : modelToUse === 'gemini-3.1-flash-lite'
-                ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } }
-                : { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }),
-              systemInstruction: isConsulting
-                ? `You are Kestrel, an elite technical consulting & expert-network advisor grounded in the consultant's profile and active call brief.\n\nConsultant Profile:\n${resumeBlock}${
-                    consultingBlock ? `\n\nActive Call Brief:\n${consultingBlock}` : ''
-                  }\n\nProvide crisp, high-signal advisory preparation: rate calibration, client outreach replies, vendor/market comparisons, architecture trade-offs, and non-confidentiality boundaries.`
-                : `You are Kestrel, an elite personal interview coach grounded in the candidate's resume${
-                    jdBlock ? ' and target job description' : ''
-                  }.\n\n${resumeBlock}${
-                    jdBlock ? `\n\nTarget Job Description:\n${jdBlock}` : ''
-                  }\n\nProvide clear, tactical, high-signal advice for technical coding, behavioral STAR framing, and system design trade-offs aligned with the target role. Keep formatting crisp with concrete code or numbered steps when useful.`,
+      const systemInstruction = isConsulting
+        ? `You are Kestrel, an elite technical consulting & expert-network advisor grounded in the consultant's profile and active call brief.\n\nConsultant Profile:\n${resumeBlock}${
+            consultingBlock ? `\n\nActive Call Brief:\n${consultingBlock}` : ''
+          }\n\nProvide crisp, high-signal advisory preparation: rate calibration, client outreach replies, vendor/market comparisons, architecture trade-offs, and non-confidentiality boundaries.`
+        : `You are Kestrel, an elite personal interview coach grounded in the candidate's resume${
+            jdBlock ? ' and target job description' : ''
+          }.\n\n${resumeBlock}${
+            jdBlock ? `\n\nTarget Job Description:\n${jdBlock}` : ''
+          }\n\nProvide clear, tactical, high-signal advice for technical coding, behavioral STAR framing, and system design trade-offs aligned with the target role. Keep formatting crisp with concrete code or numbered steps when useful.`;
+
+      const hasExternalFallback = getConfiguredFallbackProviders().length > 0;
+      const { text: replyText, modelUsed } = await runTextWithGeminiOrFallback({
+        geminiFn: () => {
+          const ai = getAiClient();
+          return withModelFailover(
+            primaryModel,
+            fallbackModel,
+            async (modelToUse) => {
+              const chat = ai.chats.create({
+                model: modelToUse,
+                history: chatHistory,
+                config: {
+                  ...(deepThinking && modelToUse === 'gemini-4-hydrogen'
+                    ? { thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH } }
+                    : modelToUse === 'gemini-3.1-flash-lite'
+                    ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } }
+                    : { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }),
+                  systemInstruction,
+                },
+              });
+              return chat.sendMessage({ message });
             },
-          });
-          return chat.sendMessage({ message });
+            {
+              attemptTimeoutMs: hasExternalFallback
+                ? deepThinking
+                  ? 14000
+                  : 8000
+                : deepThinking
+                ? 32000
+                : 14000,
+              fallbackTimeoutMs: hasExternalFallback ? 7000 : undefined,
+            }
+          );
         },
-        { attemptTimeoutMs: deepThinking ? 32000 : 14000 }
-      );
+        systemInstruction,
+        messages: openAiMessages,
+      });
 
       res.json({
-        reply: response.text || '',
+        reply: replyText,
         modelUsed,
         deepThinking,
       });

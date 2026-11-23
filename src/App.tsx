@@ -92,6 +92,11 @@ export default function App() {
   const [errorNotice, setErrorNotice] = useState<string | null>(null);
   const [isRecordingShortcut, setIsRecordingShortcut] = useState(false);
   const [scratchpadNotes, setScratchpadNotes] = useState('');
+  const [cloudCapabilities, setCloudCapabilities] = useState<{
+    hasGemini: boolean;
+    hasGroq: boolean;
+    hasOpenAi: boolean;
+  } | null>(null);
 
   const audioFileInputRef = useRef<HTMLInputElement | null>(null);
   const transcriptContainerRef = useRef<HTMLDivElement | null>(null);
@@ -143,6 +148,25 @@ export default function App() {
       setSessions(loadedSessions);
       setChatMessages(loadedChat);
       setOverlaySettings(loadedSettings);
+    })();
+
+    void (async () => {
+      try {
+        const res = await fetch('/api/health');
+        if (!res.ok) return;
+        const data = (await res.json()) as {
+          hasKey?: boolean;
+          hasGroqKey?: boolean;
+          hasOpenAiKey?: boolean;
+        };
+        setCloudCapabilities({
+          hasGemini: Boolean(data.hasKey),
+          hasGroq: Boolean(data.hasGroqKey),
+          hasOpenAi: Boolean(data.hasOpenAiKey),
+        });
+      } catch {
+        // Keep default status label silently
+      }
     })();
   }, []);
 
@@ -382,9 +406,11 @@ export default function App() {
         }
       } catch (err) {
         clearTimeout(timeoutId);
-        // Ignore deliberate abort when a newer question supersedes this one
-        if (controller.signal.aborted && streamAbortRef.current !== controller) {
-          return;
+        // Ignore superseded requests cleanly regardless of error type
+        if (streamAbortRef.current !== controller || controller.signal.aborted) {
+          if (streamAbortRef.current !== controller) {
+            return;
+          }
         }
         // Preserve already streamed live output rather than discarding it for offline fallback
         if (streamedText.trim().length > 0 && !promotedAnswerId) {
@@ -421,12 +447,14 @@ export default function App() {
                 conversationContext: transcriptRef.current.slice(-6).map((t) => t.text),
               }),
             });
+            if (streamAbortRef.current !== controller) return;
             if (directRes.ok) {
               const directData = (await directRes.json()) as {
                 answer?: Record<string, unknown>;
                 modelUsed?: string;
                 deepThinking?: boolean;
               };
+              if (streamAbortRef.current !== controller) return;
               if (directData.answer) {
                 const totalMs = Math.round(performance.now() - startedAt);
                 const recovered = normalizeCoachingAnswer(
@@ -450,9 +478,10 @@ export default function App() {
               }
             }
           } catch {
-            // Fall through to offline synthesis only if direct JSON endpoint also failed
+            if (streamAbortRef.current !== controller) return;
           }
 
+          if (streamAbortRef.current !== controller) return;
           const msg =
             err instanceof Error && err.name === 'AbortError'
               ? 'Live response timed out.'
@@ -857,7 +886,20 @@ export default function App() {
               ·
             </span>
             <span className="hidden sm:inline whitespace-nowrap">
-              {isOnline ? 'Live Cloud + Local Vault Ready' : 'Offline Vault Active'}
+              {!isOnline
+                ? 'Offline Vault Active'
+                : cloudCapabilities
+                ? (() => {
+                    const activeProviders = [
+                      cloudCapabilities.hasGemini ? 'Gemini' : null,
+                      cloudCapabilities.hasGroq ? 'Groq' : null,
+                      cloudCapabilities.hasOpenAi ? 'OpenAI' : null,
+                    ].filter(Boolean);
+                    return activeProviders.length > 0
+                      ? `${activeProviders.join(' → ')} + Vault Ready`
+                      : 'Local Vault Ready';
+                  })()
+                : 'Live Cloud + Local Vault Ready'}
             </span>
             {liveAudio.isListening && (
               <>

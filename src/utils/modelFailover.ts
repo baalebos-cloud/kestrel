@@ -50,6 +50,8 @@ export interface FailoverOptions {
   fallbackTimeoutMs?: number;
   /** Delay before retrying on 503/429. Default 150ms. */
   retryDelayMs?: number;
+  /** External AbortSignal (e.g. client HTTP close) to cancel immediately without failing over. */
+  externalSignal?: AbortSignal;
   /** Optional status callback invoked when switching to fallback. */
   onFailover?: (fromModel: string, toModel: string, reason: string) => void;
 }
@@ -57,26 +59,59 @@ export interface FailoverOptions {
 export async function withModelFailover<T>(
   primaryModel: string,
   fallbackModel: string,
-  run: (modelToUse: string) => Promise<T>,
+  run: (modelToUse: string, signal: AbortSignal) => Promise<T>,
   options: FailoverOptions = {}
 ): Promise<{ result: T; modelUsed: string }> {
   const {
     attemptTimeoutMs = 0,
     fallbackTimeoutMs,
     retryDelayMs = 150,
+    externalSignal,
     onFailover,
   } = options;
 
-  const invoke = (model: string, timeoutMs: number) =>
-    timeoutMs > 0
-      ? raceWithTimeout(run(model), timeoutMs, `Model ${model}`)
-      : run(model);
+  const invoke = async (model: string, timeoutMs: number): Promise<T> => {
+    if (externalSignal?.aborted) {
+      throw new DOMException('Client disconnected', 'AbortError');
+    }
+
+    const attemptController = new AbortController();
+    const onExternalAbort = () => attemptController.abort();
+    externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let timedOut = false;
+    try {
+      const work = run(model, attemptController.signal);
+      if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+        return await work;
+      }
+      return await Promise.race([
+        work.catch((err) => {
+          if (timedOut && !externalSignal?.aborted) {
+            throw new Error(`Model ${model} timed out (ETIMEDOUT after ${timeoutMs}ms)`);
+          }
+          throw err;
+        }),
+        new Promise<T>((_, reject) => {
+          timer = setTimeout(() => {
+            timedOut = true;
+            attemptController.abort();
+            reject(new Error(`Model ${model} timed out (ETIMEDOUT after ${timeoutMs}ms)`));
+          }, timeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      externalSignal?.removeEventListener('abort', onExternalAbort);
+    }
+  };
 
   try {
     const result = await invoke(primaryModel, attemptTimeoutMs);
     return { result, modelUsed: primaryModel };
   } catch (err) {
-    if (!isTransientModelError(err)) {
+    if (externalSignal?.aborted || !isTransientModelError(err)) {
       throw err;
     }
 
@@ -88,20 +123,29 @@ export async function withModelFailover<T>(
       if (!isTimeoutModelError(err) && retryDelayMs > 0) {
         await new Promise((r) => setTimeout(r, retryDelayMs));
       }
+      if (externalSignal?.aborted) {
+        throw new DOMException('Client disconnected', 'AbortError');
+      }
       const fbTimeout =
         fallbackTimeoutMs ?? (attemptTimeoutMs > 0 ? Math.max(attemptTimeoutMs, 10000) : 0);
       try {
         const result = await invoke(fallbackModel, fbTimeout);
         return { result, modelUsed: fallbackModel };
       } catch (fbErr) {
-        // If fallback also failed transiently, give primary one last fast shot
-        if (!isTransientModelError(fbErr)) {
+        if (externalSignal?.aborted || !isTransientModelError(fbErr)) {
           throw fbErr;
         }
         if (retryDelayMs > 0) {
           await new Promise((r) => setTimeout(r, retryDelayMs));
         }
-        onFailover?.(fallbackModel, primaryModel, fbErr instanceof Error ? fbErr.message : String(fbErr));
+        if (externalSignal?.aborted) {
+          throw new DOMException('Client disconnected', 'AbortError');
+        }
+        onFailover?.(
+          fallbackModel,
+          primaryModel,
+          fbErr instanceof Error ? fbErr.message : String(fbErr)
+        );
         const result = await invoke(primaryModel, attemptTimeoutMs);
         return { result, modelUsed: primaryModel };
       }
