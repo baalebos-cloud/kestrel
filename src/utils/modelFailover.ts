@@ -50,10 +50,64 @@ export interface FailoverOptions {
   fallbackTimeoutMs?: number;
   /** Delay before retrying on 503/429. Default 150ms. */
   retryDelayMs?: number;
+  /** Skip final 3rd retry on primary model when external providers (Groq/OpenAI) are available. */
+  skipThirdAttempt?: boolean;
   /** External AbortSignal (e.g. client HTTP close) to cancel immediately without failing over. */
   externalSignal?: AbortSignal;
   /** Optional status callback invoked when switching to fallback. */
   onFailover?: (fromModel: string, toModel: string, reason: string) => void;
+}
+
+export class ProviderCooldownTracker {
+  private cooldownUntil = 0;
+
+  shouldAttemptPrimary(hasFallbackProviders: boolean, now = Date.now()): boolean {
+    if (!hasFallbackProviders) return true;
+    return now >= this.cooldownUntil;
+  }
+
+  isCoolingDown(now = Date.now()): boolean {
+    return now < this.cooldownUntil;
+  }
+
+  recordPrimaryFailure(
+    err: unknown,
+    hasFallbackProviders: boolean,
+    now = Date.now()
+  ): void {
+    if (!hasFallbackProviders) return;
+    const raw = err instanceof Error ? err.message : String(err);
+    if (
+      (err instanceof Error && err.name === 'AbortError') ||
+      raw.includes('Client disconnected')
+    ) {
+      return;
+    }
+
+    const isQuotaOrKeyIssue =
+      raw.includes('429') ||
+      raw.includes('RESOURCE_EXHAUSTED') ||
+      raw.includes('403') ||
+      raw.includes('PERMISSION_DENIED') ||
+      raw.includes('API_KEY_INVALID');
+
+    if (isQuotaOrKeyIssue) {
+      this.cooldownUntil = now + 120_000;
+      return;
+    }
+
+    if (isTransientModelError(err)) {
+      this.cooldownUntil = now + 60_000;
+    }
+  }
+
+  recordPrimarySuccess(): void {
+    this.cooldownUntil = 0;
+  }
+
+  reset(): void {
+    this.cooldownUntil = 0;
+  }
 }
 
 export async function withModelFailover<T>(
@@ -66,6 +120,7 @@ export async function withModelFailover<T>(
     attemptTimeoutMs = 0,
     fallbackTimeoutMs,
     retryDelayMs = 150,
+    skipThirdAttempt = false,
     externalSignal,
     onFailover,
   } = options;
@@ -132,7 +187,7 @@ export async function withModelFailover<T>(
         const result = await invoke(fallbackModel, fbTimeout);
         return { result, modelUsed: fallbackModel };
       } catch (fbErr) {
-        if (externalSignal?.aborted || !isTransientModelError(fbErr)) {
+        if (skipThirdAttempt || externalSignal?.aborted || !isTransientModelError(fbErr)) {
           throw fbErr;
         }
         if (retryDelayMs > 0) {
@@ -149,6 +204,10 @@ export async function withModelFailover<T>(
         const result = await invoke(primaryModel, attemptTimeoutMs);
         return { result, modelUsed: primaryModel };
       }
+    }
+
+    if (skipThirdAttempt) {
+      throw err;
     }
 
     if (retryDelayMs > 0) {

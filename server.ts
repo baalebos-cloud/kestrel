@@ -24,7 +24,11 @@ import {
   resolveCoachingCategory,
 } from './src/utils/consultingPrep.ts';
 import { buildJobDescriptionContextBlock } from './src/utils/jobDescription.ts';
-import { withModelFailover } from './src/utils/modelFailover.ts';
+import {
+  ProviderCooldownTracker,
+  withModelFailover,
+} from './src/utils/modelFailover.ts';
+import { extractPdfTextFromBase64 } from './src/utils/pdfExtractor.ts';
 import { DelimitedStreamParser, META_MARKER } from './src/utils/streamDelimiter.ts';
 import {
   completeWithOpenAiCompatibleFallback,
@@ -41,6 +45,7 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
 const aiClientCache = new Map<string, GoogleGenAI>();
+const geminiCooldown = new ProviderCooldownTracker();
 
 function hasGeminiKey(): boolean {
   return Boolean(process.env.GEMINI_API_KEY?.trim());
@@ -72,23 +77,31 @@ function getAiClient(apiVersion?: string): GoogleGenAI {
 async function runTextWithGeminiOrFallback(opts: {
   geminiFn?: () => Promise<{ result: { text?: string }; modelUsed: string }>;
   systemInstruction: string;
-  prompt?: string;
+  prompt?: string | (() => Promise<string | undefined>);
   messages?: ChatTurnMessage[];
   jsonMode?: boolean;
   maxTokens?: number;
+  fallbackTimeoutMs?: number;
   externalSignal?: AbortSignal;
 }): Promise<{ text: string; modelUsed: string }> {
   const fallbackProviders = getConfiguredFallbackProviders();
+  const hasExternalFallback = fallbackProviders.length > 0;
   let lastGeminiErr: unknown = null;
 
-  if (hasGeminiKey() && opts.geminiFn) {
+  if (
+    geminiCooldown.shouldAttemptPrimary(hasExternalFallback) &&
+    hasGeminiKey() &&
+    opts.geminiFn
+  ) {
     try {
       const { result, modelUsed } = await opts.geminiFn();
       const text = (result.text || '').trim();
       if (text) {
+        geminiCooldown.recordPrimarySuccess();
         return { text, modelUsed };
       }
       lastGeminiErr = new Error('Gemini returned empty response');
+      geminiCooldown.recordPrimaryFailure(lastGeminiErr, hasExternalFallback);
     } catch (err) {
       if (
         opts.externalSignal?.aborted ||
@@ -97,17 +110,22 @@ async function runTextWithGeminiOrFallback(opts: {
         throw err;
       }
       lastGeminiErr = err;
+      geminiCooldown.recordPrimaryFailure(err, hasExternalFallback);
     }
   } else if (!hasGeminiKey()) {
     lastGeminiErr = new Error('GEMINI_API_KEY is not configured in the environment.');
+  } else {
+    lastGeminiErr = new Error('Gemini cooldown active; routing directly to fallback provider.');
   }
 
-  if (fallbackProviders.length > 0) {
+  if (hasExternalFallback) {
+    const resolvedPrompt =
+      typeof opts.prompt === 'function' ? await opts.prompt() : opts.prompt;
     const msgs: ChatTurnMessage[] =
       opts.messages && opts.messages.length > 0
         ? opts.messages
-        : opts.prompt
-        ? [{ role: 'user', content: opts.prompt }]
+        : resolvedPrompt
+        ? [{ role: 'user', content: resolvedPrompt }]
         : [];
     if (msgs.length > 0) {
       const fb = await completeWithOpenAiCompatibleFallback({
@@ -115,6 +133,7 @@ async function runTextWithGeminiOrFallback(opts: {
         messages: msgs,
         jsonMode: opts.jsonMode,
         maxTokens: opts.maxTokens,
+        timeoutMs: opts.fallbackTimeoutMs ?? 6500,
         externalSignal: opts.externalSignal,
         providers: fallbackProviders,
       });
@@ -531,6 +550,7 @@ async function createApp() {
       hasGroqKey: Boolean(process.env.GROQ_API_KEY?.trim()),
       hasOpenAiKey: Boolean(process.env.OPENAI_API_KEY?.trim()),
       fallbackProviders: fallbackProviders.map((p) => p.label),
+      geminiCoolingDown: geminiCooldown.isCoolingDown(),
     });
   });
 
@@ -568,17 +588,20 @@ async function createApp() {
           }
         : textPrompt;
 
+      const hasExternalFallback = getConfiguredFallbackProviders().length > 0;
+      let extractedPdfText = '';
       const { text: rawResponseText, modelUsed } = await runTextWithGeminiOrFallback({
         geminiFn: () => {
           const ai = getAiClient();
           return withModelFailover(
             'gemini-3.1-flash-lite',
             'gemini-4-hydrogen',
-            (modelToUse) =>
+            (modelToUse, signal) =>
               ai.models.generateContent({
                 model: modelToUse,
                 contents,
                 config: {
+                  abortSignal: signal,
                   thinkingConfig: {
                     thinkingLevel:
                       modelToUse === 'gemini-3.1-flash-lite'
@@ -617,17 +640,38 @@ async function createApp() {
                     },
                   },
                 },
-              })
+              }),
+            {
+              attemptTimeoutMs: hasExternalFallback ? 4000 : 15000,
+              fallbackTimeoutMs: hasExternalFallback ? 2500 : 12000,
+              skipThirdAttempt: hasExternalFallback,
+            }
           );
         },
         systemInstruction:
           'You extract concise, factual resume highlights for live interview grounding. Return strictly valid JSON.',
-        prompt: !fileBase64 ? textPrompt : undefined,
+        prompt: async () => {
+          if (!fileBase64) return textPrompt;
+          extractedPdfText = await extractPdfTextFromBase64(fileBase64);
+          if (extractedPdfText.trim().length < 15) {
+            throw new Error(
+              'This PDF appears to be a scanned image with no selectable text. Paste your resume text directly below.'
+            );
+          }
+          return `${promptSuffix}\n\nResume:\n${extractedPdfText.slice(0, 12000)}`;
+        },
         jsonMode: true,
         maxTokens: 1600,
+        fallbackTimeoutMs: 7000,
       });
 
       const parsed = safeParseJsonServer<Record<string, unknown>>(rawResponseText, {});
+      if (
+        extractedPdfText &&
+        (typeof parsed.extractedText !== 'string' || parsed.extractedText.trim().length < 20)
+      ) {
+        parsed.extractedText = extractedPdfText.slice(0, 12000);
+      }
       res.json({ profile: parsed, modelUsed });
     } catch (err) {
       const { status, message } = formatGeminiError(err);
@@ -733,26 +777,39 @@ async function createApp() {
         })
       );
 
+      const hasExternalFallback = getConfiguredFallbackProviders().length > 0;
+
       // For JS-rendered SPAs or pages that blocked simple HTML fetch, ask Gemini URL Context tool
-      if (sparseUrls.length > 0 && hasGeminiKey()) {
+      if (
+        sparseUrls.length > 0 &&
+        hasGeminiKey() &&
+        geminiCooldown.shouldAttemptPrimary(hasExternalFallback)
+      ) {
         try {
           const ai = getAiClient();
           const urlCtxRes = await withModelFailover(
             'gemini-4-hydrogen',
             'gemini-3.1-flash-lite',
-            (modelToUse) =>
+            (modelToUse, signal) =>
               ai.models.generateContent({
                 model: modelToUse,
                 contents: `Read these public developer portfolio/project URLs and summarize the candidate's name, role, technical skills, projects (with what each project does and technologies used), and certifications:\n${sparseUrls.join(
                   '\n'
                 )}`,
                 config: {
+                  abortSignal: signal,
                   tools: [{ urlContext: {} }],
                 },
-              })
+              }),
+            {
+              attemptTimeoutMs: hasExternalFallback ? 3500 : 10000,
+              fallbackTimeoutMs: hasExternalFallback ? 2500 : 8000,
+              skipThirdAttempt: hasExternalFallback,
+            }
           );
           const urlCtxText = (urlCtxRes.result.text || '').trim();
           if (urlCtxText.length > 40) {
+            geminiCooldown.recordPrimarySuccess();
             collectedTexts.push(`URL Context Summary:\n${urlCtxText.slice(0, 5000)}`);
             for (const src of sources) {
               if (sparseUrls.includes(src.url)) {
@@ -761,7 +818,8 @@ async function createApp() {
               }
             }
           }
-        } catch {
+        } catch (err) {
+          geminiCooldown.recordPrimaryFailure(err, hasExternalFallback);
           for (const src of sources) {
             if (sparseUrls.includes(src.url) && src.status === 'partial') {
               src.status = collectedTexts.length > 0 ? 'partial' : 'failed';
@@ -796,11 +854,12 @@ async function createApp() {
           return withModelFailover(
             'gemini-3.1-flash-lite',
             'gemini-4-hydrogen',
-            (modelToUse) =>
+            (modelToUse, signal) =>
               ai.models.generateContent({
                 model: modelToUse,
                 contents: extractionPrompt,
                 config: {
+                  abortSignal: signal,
                   thinkingConfig: {
                     thinkingLevel:
                       modelToUse === 'gemini-3.1-flash-lite'
@@ -841,7 +900,12 @@ async function createApp() {
                     required: ['fullName', 'targetRole', 'summary', 'coreSkills', 'projects'],
                   },
                 },
-              })
+              }),
+            {
+              attemptTimeoutMs: hasExternalFallback ? 4000 : 12000,
+              fallbackTimeoutMs: hasExternalFallback ? 2500 : 10000,
+              skipThirdAttempt: hasExternalFallback,
+            }
           );
         },
         systemInstruction:
@@ -849,6 +913,7 @@ async function createApp() {
         prompt: extractionPrompt,
         jsonMode: true,
         maxTokens: 1600,
+        fallbackTimeoutMs: 7000,
       });
 
       type ExtractedLinksShape = {
@@ -989,17 +1054,19 @@ Rules:
 - Make "replyDraft" polite, concise, direct, confirming non-confidentiality, stating availability for a 5-10 min scoping chat, and addressing hourly rate professionally.
 - Return strictly valid JSON with keys: clientTopic, targetCompanies, recommendedRateRange, advisorSummary, prepTalkingPoints (string[]), replyDraft.`;
 
+      const hasExternalFallback = getConfiguredFallbackProviders().length > 0;
       const { text: rawPrepText, modelUsed } = await runTextWithGeminiOrFallback({
         geminiFn: () => {
           const ai = getAiClient();
           return withModelFailover(
             'gemini-3.1-flash-lite',
             'gemini-4-hydrogen',
-            (modelToUse) =>
+            (modelToUse, signal) =>
               ai.models.generateContent({
                 model: modelToUse,
                 contents: prepPrompt,
                 config: {
+                  abortSignal: signal,
                   thinkingConfig: {
                     thinkingLevel:
                       modelToUse === 'gemini-3.1-flash-lite'
@@ -1033,7 +1100,12 @@ Rules:
                     ],
                   },
                 },
-              })
+              }),
+            {
+              attemptTimeoutMs: hasExternalFallback ? 4000 : 12000,
+              fallbackTimeoutMs: hasExternalFallback ? 2500 : 10000,
+              skipThirdAttempt: hasExternalFallback,
+            }
           );
         },
         systemInstruction:
@@ -1041,6 +1113,7 @@ Rules:
         prompt: prepPrompt,
         jsonMode: true,
         maxTokens: 1600,
+        fallbackTimeoutMs: 7000,
       });
 
       const parsed = safeParseJsonServer<{
@@ -1153,17 +1226,20 @@ Rules:
           }
         : textContents;
 
+      const hasExternalFallback = getConfiguredFallbackProviders().length > 0;
+      let extractedPdfText = '';
       const { text: rawJdText, modelUsed } = await runTextWithGeminiOrFallback({
         geminiFn: () => {
           const ai = getAiClient();
           return withModelFailover(
             'gemini-3.1-flash-lite',
             'gemini-4-hydrogen',
-            (modelToUse) =>
+            (modelToUse, signal) =>
               ai.models.generateContent({
                 model: modelToUse,
                 contents,
                 config: {
+                  abortSignal: signal,
                   thinkingConfig: {
                     thinkingLevel:
                       modelToUse === 'gemini-3.1-flash-lite'
@@ -1199,14 +1275,30 @@ Rules:
                     ],
                   },
                 },
-              })
+              }),
+            {
+              attemptTimeoutMs: hasExternalFallback ? 4000 : 15000,
+              fallbackTimeoutMs: hasExternalFallback ? 2500 : 12000,
+              skipThirdAttempt: hasExternalFallback,
+            }
           );
         },
         systemInstruction:
           'Return strictly valid JSON. Extract only factual requirements from the provided job description.',
-        prompt: !fileBase64 ? textContents : undefined,
+        prompt: async () => {
+          if (combinedText) return textContents;
+          if (!fileBase64) return undefined;
+          extractedPdfText = await extractPdfTextFromBase64(fileBase64);
+          if (extractedPdfText.trim().length < 15) {
+            throw new Error(
+              'This PDF appears to be a scanned image with no selectable text. Paste the job description text directly below.'
+            );
+          }
+          return `${promptText}\n\nJob Description Source:\n${extractedPdfText.slice(0, 10000)}`;
+        },
         jsonMode: true,
         maxTokens: 1800,
+        fallbackTimeoutMs: 7000,
       });
 
       const parsed = safeParseJsonServer<{
@@ -1226,7 +1318,7 @@ Rules:
           rawText:
             (parsed.extractedText?.trim().length || 0) > 40
               ? parsed.extractedText!.trim()
-              : combinedText,
+              : combinedText || extractedPdfText.slice(0, 10000),
           mustHaveSkills: Array.isArray(parsed.mustHaveSkills)
             ? parsed.mustHaveSkills.map(String).filter(Boolean).slice(0, 16)
             : [],
@@ -1269,11 +1361,12 @@ Rules:
           return withModelFailover(
             'gemini-3.1-flash-lite',
             'gemini-4-hydrogen',
-            (modelToUse) =>
+            (modelToUse, signal) =>
               ai.models.generateContent({
                 model: modelToUse,
                 contents: detectPrompt,
                 config: {
+                  abortSignal: signal,
                   thinkingConfig: {
                     thinkingLevel:
                       modelToUse === 'gemini-3.1-flash-lite'
@@ -1294,7 +1387,11 @@ Rules:
                   },
                 },
               }),
-            { attemptTimeoutMs: fallbackCount > 0 ? 4500 : 5500 }
+            {
+              attemptTimeoutMs: fallbackCount > 0 ? 2500 : 5000,
+              fallbackTimeoutMs: fallbackCount > 0 ? 2000 : 5000,
+              skipThirdAttempt: fallbackCount > 0,
+            }
           );
         },
         systemInstruction:
@@ -1302,6 +1399,7 @@ Rules:
         prompt: detectPrompt,
         jsonMode: true,
         maxTokens: 150,
+        fallbackTimeoutMs: 4500,
       });
 
       const parsed = safeParseJsonServer<{
@@ -1451,12 +1549,17 @@ ${categoryInstructions}`;
             {
               attemptTimeoutMs: hasExternalFallback
                 ? deepThinking
-                  ? 9000
-                  : 5500
+                  ? 4200
+                  : 2800
                 : deepThinking
                 ? 12000
                 : 8000,
-              fallbackTimeoutMs: hasExternalFallback ? 5500 : 12000,
+              fallbackTimeoutMs: hasExternalFallback
+                ? deepThinking
+                  ? 3000
+                  : 2500
+                : 12000,
+              skipThirdAttempt: hasExternalFallback,
               externalSignal: reqAbort.signal,
             }
           );
@@ -1466,6 +1569,7 @@ ${categoryInstructions}`;
         prompt: promptText,
         jsonMode: true,
         maxTokens: deepThinking ? 2000 : 1400,
+        fallbackTimeoutMs: 6500,
         externalSignal: reqAbort.signal,
       });
 
@@ -1607,7 +1711,7 @@ ${META_MARKER}
       let geminiSucceeded = false;
       let lastGeminiErr: unknown = null;
 
-      if (hasGeminiKey()) {
+      if (geminiCooldown.shouldAttemptPrimary(hasExternalFallback) && hasGeminiKey()) {
         try {
           const ai = getAiClient();
           const streamSession = await withModelFailover(
@@ -1674,12 +1778,13 @@ ${META_MARKER}
             {
               attemptTimeoutMs: hasExternalFallback
                 ? deepThinking
-                  ? 8500
-                  : 5500
+                  ? 4000
+                  : 2800
                 : deepThinking
                 ? 11000
                 : 7500,
-              fallbackTimeoutMs: hasExternalFallback ? 5500 : 11000,
+              fallbackTimeoutMs: hasExternalFallback ? 2500 : 11000,
+              skipThirdAttempt: hasExternalFallback,
               externalSignal: reqAbortController.signal,
               onFailover: (_from, to) => {
                 sendEvent('ping', { stage: `switching_${to}` });
@@ -1725,14 +1830,18 @@ ${META_MARKER}
             rawMeta = tail.rawMeta;
           }
           geminiSucceeded = true;
+          geminiCooldown.recordPrimarySuccess();
         } catch (geminiErr) {
           if (clientClosed || !shouldTriggerProviderFallback(geminiErr, reqAbortController.signal)) {
             throw geminiErr;
           }
           lastGeminiErr = geminiErr;
+          geminiCooldown.recordPrimaryFailure(geminiErr, hasExternalFallback);
         }
-      } else {
+      } else if (!hasGeminiKey()) {
         lastGeminiErr = new Error('GEMINI_API_KEY is not configured in the environment.');
+      } else {
+        lastGeminiErr = new Error('Gemini cooldown active; routing directly to fallback provider.');
       }
 
       if (!geminiSucceeded && !clientClosed) {
@@ -1745,7 +1854,7 @@ ${META_MARKER}
           systemInstruction: systemPrompt,
           prompt: unifiedPrompt,
           maxTokens: deepThinking ? 1150 : 850,
-          firstTokenTimeoutMs: 9000,
+          firstTokenTimeoutMs: 4500,
           externalSignal: reqAbortController.signal,
           providers: fallbackProviders,
         });
@@ -1838,14 +1947,17 @@ ${META_MARKER}
         return;
       }
 
+      const fallbackProviders = getConfiguredFallbackProviders();
+      const hasExternalFallback = fallbackProviders.length > 0;
       let lastGeminiErr: unknown = null;
-      if (hasGeminiKey()) {
+
+      if (geminiCooldown.shouldAttemptPrimary(hasExternalFallback) && hasGeminiKey()) {
         try {
           const ai = getAiClient('v1beta');
           const { result: response, modelUsed } = await withModelFailover(
             'gemini-3.5-transcribe',
             'gemini-3.1-flash-lite',
-            (modelToUse) =>
+            (modelToUse, signal) =>
               ai.models.generateContent({
                 model: modelToUse,
                 contents: {
@@ -1861,9 +1973,18 @@ ${META_MARKER}
                     },
                   ],
                 },
-              })
+                config: {
+                  abortSignal: signal,
+                },
+              }),
+            {
+              attemptTimeoutMs: hasExternalFallback ? 4000 : 12000,
+              fallbackTimeoutMs: hasExternalFallback ? 2500 : 10000,
+              skipThirdAttempt: hasExternalFallback,
+            }
           );
 
+          geminiCooldown.recordPrimarySuccess();
           res.json({
             transcript: (response.text || '').trim(),
             modelUsed,
@@ -1871,13 +1992,19 @@ ${META_MARKER}
           return;
         } catch (err) {
           lastGeminiErr = err;
+          geminiCooldown.recordPrimaryFailure(err, hasExternalFallback);
         }
-      } else {
+      } else if (!hasGeminiKey()) {
         lastGeminiErr = new Error('GEMINI_API_KEY is not configured in the environment.');
+      } else {
+        lastGeminiErr = new Error('Gemini cooldown active; routing audio to fallback provider.');
       }
 
-      const fallbackProviders = getConfiguredFallbackProviders();
-      if (fallbackProviders.length > 0 && shouldTriggerProviderFallback(lastGeminiErr)) {
+      if (
+        hasExternalFallback &&
+        (shouldTriggerProviderFallback(lastGeminiErr) ||
+          !geminiCooldown.shouldAttemptPrimary(hasExternalFallback))
+      ) {
         const fb = await transcribeWithFallbackProviders({
           audioBase64,
           mimeType,
@@ -1956,11 +2083,12 @@ ${META_MARKER}
           return withModelFailover(
             primaryModel,
             fallbackModel,
-            async (modelToUse) => {
+            async (modelToUse, signal) => {
               const chat = ai.chats.create({
                 model: modelToUse,
                 history: chatHistory,
                 config: {
+                  abortSignal: signal,
                   ...(deepThinking && modelToUse === 'gemini-4-hydrogen'
                     ? { thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH } }
                     : modelToUse === 'gemini-3.1-flash-lite'
@@ -1974,17 +2102,19 @@ ${META_MARKER}
             {
               attemptTimeoutMs: hasExternalFallback
                 ? deepThinking
-                  ? 14000
-                  : 8000
+                  ? 4500
+                  : 3500
                 : deepThinking
                 ? 32000
                 : 14000,
-              fallbackTimeoutMs: hasExternalFallback ? 7000 : undefined,
+              fallbackTimeoutMs: hasExternalFallback ? 3000 : 14000,
+              skipThirdAttempt: hasExternalFallback,
             }
           );
         },
         systemInstruction,
         messages: openAiMessages,
+        fallbackTimeoutMs: 7000,
       });
 
       res.json({

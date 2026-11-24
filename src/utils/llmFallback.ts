@@ -5,14 +5,46 @@ export interface OpenAiCompatibleProvider {
   label: string;
   apiKey: string;
   chatUrl: string;
+  modelsUrl: string;
   audioUrl: string;
   model: string;
+  fallbackModels: string[];
   audioModel: string;
+  fallbackAudioModels: string[];
 }
 
 export interface ChatTurnMessage {
   role: 'system' | 'user' | 'assistant';
   content: string;
+}
+
+const GROQ_CHAT_CANDIDATES = [
+  'llama-3.3-70b-versatile',
+  'llama-3.1-8b-instant',
+  'meta-llama/llama-4-scout-17b-16e-instruct',
+  'openai/gpt-oss-120b',
+  'qwen/qwen3-32b',
+  'openai/gpt-oss-20b',
+];
+
+const GROQ_AUDIO_CANDIDATES = ['whisper-large-v3-turbo', 'whisper-large-v3'];
+
+const OPENAI_CHAT_CANDIDATES = ['gpt-4o-mini', 'gpt-4.1-mini', 'gpt-4o', 'gpt-5-mini'];
+
+const OPENAI_AUDIO_CANDIDATES = ['gpt-4o-mini-transcribe', 'whisper-1'];
+
+const CACHE_TTL_MS = 10 * 60 * 1000;
+const workingModelCache = new Map<string, { model: string; expiresAt: number }>();
+const discoveredModelsCache = new Map<string, { models: string[]; expiresAt: number }>();
+
+export function clearFallbackModelCaches(): void {
+  workingModelCache.clear();
+  discoveredModelsCache.clear();
+}
+
+function getProviderCacheKey(provider: OpenAiCompatibleProvider): string {
+  const keyTail = provider.apiKey.slice(-8);
+  return `${provider.id}:${keyTail}:${provider.chatUrl}`;
 }
 
 export function getConfiguredFallbackProviders(
@@ -23,26 +55,36 @@ export function getConfiguredFallbackProviders(
   const openaiKey = env.OPENAI_API_KEY?.trim();
 
   if (groqKey) {
+    const primaryModel = env.GROQ_MODEL?.trim() || 'llama-3.3-70b-versatile';
+    const primaryAudio = env.GROQ_AUDIO_MODEL?.trim() || 'whisper-large-v3-turbo';
     providers.push({
       id: 'groq',
       label: 'Groq',
       apiKey: groqKey,
       chatUrl: 'https://api.groq.com/openai/v1/chat/completions',
+      modelsUrl: 'https://api.groq.com/openai/v1/models',
       audioUrl: 'https://api.groq.com/openai/v1/audio/transcriptions',
-      model: env.GROQ_MODEL?.trim() || 'llama-3.3-70b-versatile',
-      audioModel: env.GROQ_AUDIO_MODEL?.trim() || 'whisper-large-v3-turbo',
+      model: primaryModel,
+      fallbackModels: GROQ_CHAT_CANDIDATES.filter((m) => m !== primaryModel),
+      audioModel: primaryAudio,
+      fallbackAudioModels: GROQ_AUDIO_CANDIDATES.filter((m) => m !== primaryAudio),
     });
   }
 
   if (openaiKey) {
+    const primaryModel = env.OPENAI_MODEL?.trim() || 'gpt-4o-mini';
+    const primaryAudio = env.OPENAI_AUDIO_MODEL?.trim() || 'gpt-4o-mini-transcribe';
     providers.push({
       id: 'openai',
       label: 'OpenAI',
       apiKey: openaiKey,
       chatUrl: 'https://api.openai.com/v1/chat/completions',
+      modelsUrl: 'https://api.openai.com/v1/models',
       audioUrl: 'https://api.openai.com/v1/audio/transcriptions',
-      model: env.OPENAI_MODEL?.trim() || 'gpt-4o-mini',
-      audioModel: env.OPENAI_AUDIO_MODEL?.trim() || 'gpt-4o-mini-transcribe',
+      model: primaryModel,
+      fallbackModels: OPENAI_CHAT_CANDIDATES.filter((m) => m !== primaryModel),
+      audioModel: primaryAudio,
+      fallbackAudioModels: OPENAI_AUDIO_CANDIDATES.filter((m) => m !== primaryAudio),
     });
   }
 
@@ -64,6 +106,155 @@ export function shouldTriggerProviderFallback(
     return false;
   }
   return Boolean(raw);
+}
+
+export function isModelAccessOrNotFoundError(status: number, errBody: string): boolean {
+  const lower = errBody.toLowerCase();
+  if (status === 404) return true;
+  if (status === 400 || status === 403) {
+    return (
+      lower.includes('does not exist') ||
+      lower.includes('do not have access') ||
+      lower.includes('not have access') ||
+      lower.includes('model_not_found') ||
+      lower.includes('model_decommissioned') ||
+      lower.includes('decommissioned') ||
+      lower.includes('deprecated') ||
+      lower.includes('invalid model') ||
+      lower.includes('unsupported model') ||
+      (lower.includes('model') && lower.includes('not found'))
+    );
+  }
+  return false;
+}
+
+function isResponseFormatError(status: number, errBody: string): boolean {
+  if (status !== 400) return false;
+  const lower = errBody.toLowerCase();
+  return lower.includes('response_format') || lower.includes('json_object');
+}
+
+export function filterAndRankChatModels(
+  providerId: FallbackProviderId,
+  rawModels: Array<{ id?: string; active?: boolean }>
+): string[] {
+  const excludedSubstrings = [
+    'whisper',
+    'tts',
+    'playai',
+    'orpheus',
+    'transcribe',
+    'guard',
+    'safeguard',
+    'embed',
+    'moderation',
+    'dall-e',
+    'image',
+    'sora',
+    'realtime',
+    'audio',
+    'search',
+    'babbage',
+    'davinci',
+  ];
+
+  const activeIds = rawModels
+    .filter((m) => m && typeof m.id === 'string' && m.active !== false)
+    .map((m) => m.id!.trim())
+    .filter((id) => {
+      if (!id) return false;
+      const lower = id.toLowerCase();
+      return !excludedSubstrings.some((ex) => lower.includes(ex));
+    });
+
+  const preferredOrder =
+    providerId === 'groq'
+      ? [
+          'llama-3.3-70b-versatile',
+          'meta-llama/llama-4-scout-17b-16e-instruct',
+          'meta-llama/llama-4-maverick-17b-128e-instruct',
+          'llama-3.1-8b-instant',
+          'openai/gpt-oss-120b',
+          'openai/gpt-oss-20b',
+          'qwen/qwen3-32b',
+          'moonshotai/kimi-k2-instruct',
+          'gemma2-9b-it',
+        ]
+      : [
+          'gpt-4o-mini',
+          'gpt-4.1-mini',
+          'gpt-5-mini',
+          'gpt-4o',
+          'gpt-4.1',
+          'gpt-4.1-nano',
+          'gpt-5-nano',
+        ];
+
+  const unique = Array.from(new Set(activeIds));
+  return unique.sort((a, b) => {
+    const idxA = preferredOrder.indexOf(a);
+    const idxB = preferredOrder.indexOf(b);
+    if (idxA !== -1 && idxB !== -1) return idxA - idxB;
+    if (idxA !== -1) return -1;
+    if (idxB !== -1) return 1;
+    return a.localeCompare(b);
+  });
+}
+
+async function discoverProviderChatModels(
+  provider: OpenAiCompatibleProvider,
+  fetchFn: typeof fetch,
+  externalSignal?: AbortSignal
+): Promise<string[]> {
+  const cacheKey = getProviderCacheKey(provider);
+  const now = Date.now();
+  const cached = discoveredModelsCache.get(cacheKey);
+  if (cached && cached.expiresAt > now) {
+    return cached.models;
+  }
+
+  const { signal, cleanup } = combineSignals(externalSignal, AbortSignal.timeout(3000));
+  try {
+    const res = await fetchFn(provider.modelsUrl, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${provider.apiKey}`,
+      },
+      signal,
+    });
+    if (!res.ok) return [];
+    const data = (await res.json()) as {
+      data?: Array<{ id?: string; active?: boolean }>;
+    };
+    const ranked = filterAndRankChatModels(provider.id, data.data || []);
+    if (ranked.length > 0) {
+      discoveredModelsCache.set(cacheKey, {
+        models: ranked,
+        expiresAt: Date.now() + CACHE_TTL_MS,
+      });
+    }
+    return ranked;
+  } catch {
+    return [];
+  } finally {
+    cleanup();
+  }
+}
+
+function getInitialCandidateModel(provider: OpenAiCompatibleProvider): string {
+  const cacheKey = getProviderCacheKey(provider);
+  const cached = workingModelCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.model;
+  }
+  return provider.model;
+}
+
+function rememberWorkingModel(provider: OpenAiCompatibleProvider, model: string): void {
+  workingModelCache.set(getProviderCacheKey(provider), {
+    model,
+    expiresAt: Date.now() + CACHE_TTL_MS,
+  });
 }
 
 function combineSignals(a?: AbortSignal, b?: AbortSignal): {
@@ -113,58 +304,109 @@ export async function completeWithOpenAiCompatibleFallback(
       throw new DOMException('Client disconnected', 'AbortError');
     }
 
-    const timeoutSignal = AbortSignal.timeout(opts.timeoutMs ?? 12000);
-    const { signal, cleanup } = combineSignals(opts.externalSignal, timeoutSignal);
+    const fullMessages: ChatTurnMessage[] = [
+      ...(opts.systemInstruction
+        ? [{ role: 'system' as const, content: opts.systemInstruction }]
+        : []),
+      ...opts.messages,
+    ];
 
-    try {
-      const fullMessages: ChatTurnMessage[] = [
-        ...(opts.systemInstruction
-          ? [{ role: 'system' as const, content: opts.systemInstruction }]
-          : []),
-        ...opts.messages,
-      ];
+    const triedModels = new Set<string>();
+    const candidateQueue: string[] = [getInitialCandidateModel(provider)];
+    let discoveredLoaded = false;
 
-      const res = await fetchFn(provider.chatUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${provider.apiKey}`,
-        },
-        signal,
-        body: JSON.stringify({
-          model: provider.model,
-          messages: fullMessages,
-          temperature: 0.3,
-          ...(opts.maxTokens ? { max_tokens: opts.maxTokens } : {}),
-          ...(opts.jsonMode ? { response_format: { type: 'json_object' } } : {}),
-        }),
-      });
-
-      if (!res.ok) {
-        const errBody = await res.text().catch(() => '');
-        throw new Error(`${provider.label} HTTP ${res.status}: ${errBody.slice(0, 200)}`);
-      }
-
-      const data = (await res.json()) as {
-        choices?: Array<{ message?: { content?: string | null } }>;
-      };
-      const text = (data.choices?.[0]?.message?.content || '').trim();
-      if (!text) {
-        throw new Error(`${provider.label} returned empty response`);
-      }
-
-      return {
-        text,
-        modelUsed: `${provider.id}/${provider.model}`,
-        providerId: provider.id,
-      };
-    } catch (err) {
+    while (candidateQueue.length > 0) {
       if (opts.externalSignal?.aborted) {
-        throw err;
+        throw new DOMException('Client disconnected', 'AbortError');
       }
-      errors.push(err instanceof Error ? err.message : String(err));
-    } finally {
-      cleanup();
+
+      const modelToTry = candidateQueue.shift()!;
+      if (triedModels.has(modelToTry)) continue;
+      triedModels.add(modelToTry);
+
+      let allowJsonFormat = Boolean(opts.jsonMode);
+
+      for (let formatAttempt = 0; formatAttempt < 2; formatAttempt++) {
+        const timeoutSignal = AbortSignal.timeout(opts.timeoutMs ?? 6500);
+        const { signal, cleanup } = combineSignals(opts.externalSignal, timeoutSignal);
+        const isReasoningModel =
+          modelToTry.includes('gpt-oss') || modelToTry.includes('qwen3');
+        const effectiveMaxTokens = opts.maxTokens
+          ? isReasoningModel
+            ? Math.max(opts.maxTokens, 1800)
+            : opts.maxTokens
+          : undefined;
+
+        try {
+          const res = await fetchFn(provider.chatUrl, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${provider.apiKey}`,
+            },
+            signal,
+            body: JSON.stringify({
+              model: modelToTry,
+              messages: fullMessages,
+              temperature: 0.3,
+              ...(effectiveMaxTokens ? { max_tokens: effectiveMaxTokens } : {}),
+              ...(allowJsonFormat ? { response_format: { type: 'json_object' } } : {}),
+            }),
+          });
+
+          if (!res.ok) {
+            const errBody = await res.text().catch(() => '');
+            if (allowJsonFormat && isResponseFormatError(res.status, errBody)) {
+              allowJsonFormat = false;
+              continue;
+            }
+            if (isModelAccessOrNotFoundError(res.status, errBody)) {
+              errors.push(`${provider.label} (${modelToTry}) unavailable: ${errBody.slice(0, 140)}`);
+              if (!discoveredLoaded) {
+                discoveredLoaded = true;
+                const discovered = await discoverProviderChatModels(
+                  provider,
+                  fetchFn,
+                  opts.externalSignal
+                );
+                for (const m of [...discovered, ...provider.fallbackModels]) {
+                  if (!triedModels.has(m)) candidateQueue.push(m);
+                }
+              }
+              break;
+            }
+            candidateQueue.length = 0;
+            throw new Error(`${provider.label} HTTP ${res.status}: ${errBody.slice(0, 200)}`);
+          }
+
+          const data = (await res.json()) as {
+            choices?: Array<{ message?: { content?: string | null } }>;
+          };
+          const text = (data.choices?.[0]?.message?.content || '').trim();
+          if (!text) {
+            throw new Error(`${provider.label} returned empty response`);
+          }
+
+          rememberWorkingModel(provider, modelToTry);
+          return {
+            text,
+            modelUsed: `${provider.id}/${modelToTry}`,
+            providerId: provider.id,
+          };
+        } catch (err) {
+          if (opts.externalSignal?.aborted) {
+            throw err;
+          }
+          const msg = err instanceof Error ? err.message : String(err);
+          errors.push(msg);
+          // Break inner format retry loop for non-format errors and move to next provider unless queue grew
+          break;
+        } finally {
+          cleanup();
+        }
+      }
+
+      if (triedModels.size >= 4) break;
     }
   }
 
@@ -241,68 +483,111 @@ export async function streamWithOpenAiCompatibleFallback(opts: {
       throw new DOMException('Client disconnected', 'AbortError');
     }
 
-    const timeoutController = new AbortController();
-    const timer = setTimeout(
-      () => timeoutController.abort(),
-      opts.firstTokenTimeoutMs ?? 9000
-    );
-    const { signal, cleanup } = combineSignals(opts.externalSignal, timeoutController.signal);
+    const triedModels = new Set<string>();
+    const candidateQueue: string[] = [getInitialCandidateModel(provider)];
+    let discoveredLoaded = false;
 
-    try {
-      const res = await fetchFn(provider.chatUrl, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${provider.apiKey}`,
-        },
-        signal,
-        body: JSON.stringify({
-          model: provider.model,
-          messages: [
-            { role: 'system', content: opts.systemInstruction },
-            { role: 'user', content: opts.prompt },
-          ],
-          temperature: 0.3,
-          stream: true,
-          ...(opts.maxTokens ? { max_tokens: opts.maxTokens } : {}),
-        }),
-      });
-
-      if (!res.ok || !res.body) {
-        const errBody = await res.text().catch(() => '');
-        throw new Error(`${provider.label} stream HTTP ${res.status}: ${errBody.slice(0, 200)}`);
-      }
-
-      const deltaGen = iterateOpenAiSseDeltas(res.body);
-      let firstDelta = '';
-      while (true) {
-        const step = await deltaGen.next();
-        if (step.done) break;
-        if (step.value) {
-          firstDelta = step.value;
-          break;
-        }
-      }
-      clearTimeout(timer);
-      cleanup();
-
-      if (!firstDelta) {
-        throw new Error(`${provider.label} opened empty SSE stream`);
-      }
-
-      return {
-        modelUsed: `${provider.id}/${provider.model}`,
-        providerId: provider.id,
-        firstDelta,
-        rest: deltaGen,
-      };
-    } catch (err) {
-      clearTimeout(timer);
-      cleanup();
+    while (candidateQueue.length > 0) {
       if (opts.externalSignal?.aborted) {
-        throw err;
+        throw new DOMException('Client disconnected', 'AbortError');
       }
-      errors.push(err instanceof Error ? err.message : String(err));
+
+      const modelToTry = candidateQueue.shift()!;
+      if (triedModels.has(modelToTry)) continue;
+      triedModels.add(modelToTry);
+
+      const timeoutController = new AbortController();
+      const timer = setTimeout(
+        () => timeoutController.abort(),
+        opts.firstTokenTimeoutMs ?? 4500
+      );
+      const { signal, cleanup } = combineSignals(opts.externalSignal, timeoutController.signal);
+      const isReasoningModel =
+        modelToTry.includes('gpt-oss') || modelToTry.includes('qwen3');
+      const effectiveMaxTokens = opts.maxTokens
+        ? isReasoningModel
+          ? Math.max(opts.maxTokens, 1800)
+          : opts.maxTokens
+        : undefined;
+
+      try {
+        const res = await fetchFn(provider.chatUrl, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${provider.apiKey}`,
+          },
+          signal,
+          body: JSON.stringify({
+            model: modelToTry,
+            messages: [
+              { role: 'system', content: opts.systemInstruction },
+              { role: 'user', content: opts.prompt },
+            ],
+            temperature: 0.3,
+            stream: true,
+            ...(effectiveMaxTokens ? { max_tokens: effectiveMaxTokens } : {}),
+          }),
+        });
+
+        if (!res.ok || !res.body) {
+          const errBody = await res.text().catch(() => '');
+          clearTimeout(timer);
+          cleanup();
+          if (isModelAccessOrNotFoundError(res.status, errBody)) {
+            errors.push(`${provider.label} (${modelToTry}) unavailable: ${errBody.slice(0, 140)}`);
+            if (!discoveredLoaded) {
+              discoveredLoaded = true;
+              const discovered = await discoverProviderChatModels(
+                provider,
+                fetchFn,
+                opts.externalSignal
+              );
+              for (const m of [...discovered, ...provider.fallbackModels]) {
+                if (!triedModels.has(m)) candidateQueue.push(m);
+              }
+            }
+            if (triedModels.size < 4) continue;
+            break;
+          }
+          candidateQueue.length = 0;
+          throw new Error(`${provider.label} stream HTTP ${res.status}: ${errBody.slice(0, 200)}`);
+        }
+
+        const deltaGen = iterateOpenAiSseDeltas(res.body);
+        let firstDelta = '';
+        while (true) {
+          const step = await deltaGen.next();
+          if (step.done) break;
+          if (step.value) {
+            firstDelta = step.value;
+            break;
+          }
+        }
+        clearTimeout(timer);
+        cleanup();
+
+        if (!firstDelta) {
+          throw new Error(`${provider.label} (${modelToTry}) opened empty SSE stream`);
+        }
+
+        rememberWorkingModel(provider, modelToTry);
+        return {
+          modelUsed: `${provider.id}/${modelToTry}`,
+          providerId: provider.id,
+          firstDelta,
+          rest: deltaGen,
+        };
+      } catch (err) {
+        clearTimeout(timer);
+        cleanup();
+        if (opts.externalSignal?.aborted) {
+          throw err;
+        }
+        errors.push(err instanceof Error ? err.message : String(err));
+        // Only try more models on the same provider if they were queued by model access failure
+        if (candidateQueue.length === 0) break;
+      }
     }
   }
 
@@ -332,31 +617,42 @@ export async function transcribeWithFallbackProviders(opts: {
   const rawBuffer = Buffer.from(opts.audioBase64, 'base64');
 
   for (const provider of providers) {
-    try {
-      const form = new FormData();
-      form.append('file', new Blob([rawBuffer], { type: opts.mimeType }), `audio.${ext}`);
-      form.append('model', provider.audioModel);
+    const audioModels = Array.from(
+      new Set([provider.audioModel, ...provider.fallbackAudioModels])
+    );
 
-      const res = await fetchFn(provider.audioUrl, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${provider.apiKey}`,
-        },
-        signal: AbortSignal.timeout(20000),
-        body: form,
-      });
+    for (const audioModel of audioModels) {
+      try {
+        const form = new FormData();
+        form.append('file', new Blob([rawBuffer], { type: opts.mimeType }), `audio.${ext}`);
+        form.append('model', audioModel);
 
-      if (!res.ok) {
-        const errBody = await res.text().catch(() => '');
-        throw new Error(`${provider.label} audio HTTP ${res.status}: ${errBody.slice(0, 160)}`);
+        const res = await fetchFn(provider.audioUrl, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${provider.apiKey}`,
+          },
+          signal: AbortSignal.timeout(20000),
+          body: form,
+        });
+
+        if (!res.ok) {
+          const errBody = await res.text().catch(() => '');
+          if (isModelAccessOrNotFoundError(res.status, errBody)) {
+            errors.push(`${provider.label} (${audioModel}) unavailable: ${errBody.slice(0, 120)}`);
+            continue;
+          }
+          throw new Error(`${provider.label} audio HTTP ${res.status}: ${errBody.slice(0, 160)}`);
+        }
+        const data = (await res.json()) as { text?: string };
+        return {
+          transcript: (data.text || '').trim(),
+          modelUsed: `${provider.id}/${audioModel}`,
+        };
+      } catch (err) {
+        errors.push(err instanceof Error ? err.message : String(err));
+        break;
       }
-      const data = (await res.json()) as { text?: string };
-      return {
-        transcript: (data.text || '').trim(),
-        modelUsed: `${provider.id}/${provider.audioModel}`,
-      };
-    } catch (err) {
-      errors.push(err instanceof Error ? err.message : String(err));
     }
   }
 

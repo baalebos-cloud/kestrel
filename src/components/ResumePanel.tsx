@@ -156,6 +156,7 @@ export const ResumePanel: React.FC<ResumePanelProps> = ({
       const res = await fetch('/api/resume/parse', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(22000),
         body: JSON.stringify({ ...payload, targetRole }),
       });
       const data = await res.json();
@@ -186,7 +187,15 @@ export const ResumePanel: React.FC<ResumePanelProps> = ({
       onSaveProfile(next);
       setStatusMessage('Resume parsed into clean text and highlights, saved locally.');
     } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : 'Unable to parse resume.');
+      const isTimeout =
+        err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
+      setErrorMessage(
+        isTimeout
+          ? 'Resume extraction timed out across cloud providers. Please retry or paste your resume text below.'
+          : err instanceof Error
+          ? err.message
+          : 'Unable to parse resume.'
+      );
     } finally {
       setIsParsing(false);
     }
@@ -211,6 +220,7 @@ export const ResumePanel: React.FC<ResumePanelProps> = ({
       const res = await fetch('/api/resume/import-links', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(22000),
         body: JSON.stringify({
           githubUrl: githubUrl.trim(),
           portfolioUrl: portfolioUrl.trim(),
@@ -311,6 +321,7 @@ export const ResumePanel: React.FC<ResumePanelProps> = ({
       const res = await fetch('/api/consulting/prep', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(22000),
         body: JSON.stringify({
           rawBrief: rawBrief.trim(),
           clientTopic: clientTopic.trim(),
@@ -414,6 +425,7 @@ export const ResumePanel: React.FC<ResumePanelProps> = ({
       const res = await fetch('/api/job/parse', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: AbortSignal.timeout(22000),
         body: JSON.stringify({
           ...payload,
           jobTitle: jdTitle.trim(),
@@ -465,8 +477,14 @@ export const ResumePanel: React.FC<ResumePanelProps> = ({
         } — live interview answers are now tailored to this role.`
       );
     } catch (err) {
+      const isTimeout =
+        err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
       setErrorMessage(
-        err instanceof Error ? err.message : 'Unable to parse job description.'
+        isTimeout
+          ? 'Job description extraction timed out across cloud providers. Please retry or paste the JD text.'
+          : err instanceof Error
+          ? err.message
+          : 'Unable to parse job description.'
       );
     } finally {
       setIsParsingJd(false);

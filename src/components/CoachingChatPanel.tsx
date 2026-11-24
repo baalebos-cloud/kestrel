@@ -21,12 +21,12 @@ interface CoachingChatPanelProps {
 
 function sanitizeChatError(raw: string): string {
   const msg = raw.trim();
-  if (!msg) return 'Unable to reach Gemini right now. Please try again.';
+  if (!msg) return 'Unable to reach live AI providers right now. Please click Retry.';
   if (msg.includes('503') || msg.includes('UNAVAILABLE') || msg.includes('high demand')) {
-    return 'Gemini is experiencing a brief traffic spike right now. Click Retry in a second.';
+    return 'Cloud AI providers are experiencing brief high demand right now. Click Retry in a second.';
   }
   if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
-    return 'Rate limit reached. Please wait a moment and click Retry.';
+    return 'Rate limit reached across active cloud providers. Wait a moment and click Retry.';
   }
   const jsonMatch = msg.match(/\{[\s\S]*\}/);
   if (jsonMatch) {
@@ -115,7 +115,7 @@ export const CoachingChatPanel: React.FC<CoachingChatPanelProps> = ({
     setIsSending(true);
     try {
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), deepThinking ? 45000 : 25000);
+      const timeoutId = setTimeout(() => controller.abort(), deepThinking ? 26000 : 18000);
       const res = await fetch('/api/interview/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },

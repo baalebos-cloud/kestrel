@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  ProviderCooldownTracker,
   isTransientModelError,
   raceWithTimeout,
   withModelFailover,
@@ -75,6 +76,45 @@ describe('modelFailover', () => {
     assert.equal(modelUsed, 'gemini-3.1-flash-lite');
     assert.equal(result, 'recovered-primary');
     assert.equal(primaryAttempts, 2);
+  });
+
+  it('skips 3rd attempt when skipThirdAttempt is enabled for fast external fallback', async () => {
+    const attempts: string[] = [];
+    await assert.rejects(
+      () =>
+        withModelFailover(
+          'gemini-3.1-flash-lite',
+          'gemini-4-hydrogen',
+          async (model) => {
+            attempts.push(model);
+            throw new Error('503 UNAVAILABLE');
+          },
+          { attemptTimeoutMs: 200, fallbackTimeoutMs: 200, retryDelayMs: 5, skipThirdAttempt: true }
+        ),
+      /503 UNAVAILABLE/
+    );
+
+    assert.deepEqual(attempts, ['gemini-3.1-flash-lite', 'gemini-4-hydrogen']);
+  });
+
+  it('activates cooldown on transient failure only when fallback providers exist and resets on success', () => {
+    const tracker = new ProviderCooldownTracker();
+    const t0 = 1_000_000;
+
+    // Without fallback providers, always attempt primary even after failure
+    tracker.recordPrimaryFailure(new Error('503 UNAVAILABLE'), false, t0);
+    assert.equal(tracker.shouldAttemptPrimary(false, t0 + 1000), true);
+
+    // With fallback providers, failure starts 60s cooldown
+    tracker.recordPrimaryFailure(new Error('503 UNAVAILABLE'), true, t0);
+    assert.equal(tracker.shouldAttemptPrimary(true, t0 + 1000), false);
+    assert.equal(tracker.shouldAttemptPrimary(true, t0 + 61_000), true);
+
+    // Success clears cooldown immediately
+    tracker.recordPrimaryFailure(new Error('429 RESOURCE_EXHAUSTED'), true, t0);
+    assert.equal(tracker.shouldAttemptPrimary(true, t0 + 10_000), false);
+    tracker.recordPrimarySuccess();
+    assert.equal(tracker.shouldAttemptPrimary(true, t0 + 10_001), true);
   });
 
   it('aborts immediately without failover when externalSignal aborts', async () => {
