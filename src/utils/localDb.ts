@@ -6,6 +6,12 @@ import type {
   ResumeProfile,
   SavedSession,
 } from '../types';
+import {
+  safeTrimmedString,
+  sanitizeConsultingBrief,
+  sanitizeJobDescriptionProfile,
+  sanitizeResumeProfile,
+} from './profileSanitizer';
 
 const DB_NAME = 'kestrel_interview_vault_v1';
 const DB_VERSION = 1;
@@ -178,27 +184,30 @@ async function kvSet<T>(key: string, value: T): Promise<void> {
 }
 
 export async function loadResumeProfile(): Promise<ResumeProfile | null> {
-  return kvGet<ResumeProfile>(KEYS.RESUME);
+  const saved = await kvGet<ResumeProfile>(KEYS.RESUME);
+  return saved ? sanitizeResumeProfile(saved) : null;
 }
 
 export async function saveResumeProfile(profile: ResumeProfile | null): Promise<void> {
-  await kvSet(KEYS.RESUME, profile);
+  await kvSet(KEYS.RESUME, profile ? sanitizeResumeProfile(profile) : null);
 }
 
 export async function loadConsultingBrief(): Promise<ConsultingBrief | null> {
-  return kvGet<ConsultingBrief>(KEYS.CONSULTING_BRIEF);
+  const saved = await kvGet<ConsultingBrief>(KEYS.CONSULTING_BRIEF);
+  return saved ? sanitizeConsultingBrief(saved) : null;
 }
 
 export async function saveConsultingBrief(brief: ConsultingBrief | null): Promise<void> {
-  await kvSet(KEYS.CONSULTING_BRIEF, brief);
+  await kvSet(KEYS.CONSULTING_BRIEF, brief ? sanitizeConsultingBrief(brief) : null);
 }
 
 export async function loadJobDescription(): Promise<JobDescriptionProfile | null> {
-  return kvGet<JobDescriptionProfile>(KEYS.JOB_DESCRIPTION);
+  const saved = await kvGet<JobDescriptionProfile>(KEYS.JOB_DESCRIPTION);
+  return saved ? sanitizeJobDescriptionProfile(saved) : null;
 }
 
 export async function saveJobDescription(jd: JobDescriptionProfile | null): Promise<void> {
-  await kvSet(KEYS.JOB_DESCRIPTION, jd);
+  await kvSet(KEYS.JOB_DESCRIPTION, jd ? sanitizeJobDescriptionProfile(jd) : null);
 }
 
 export async function loadSavedSessions(): Promise<SavedSession[]> {
@@ -224,7 +233,12 @@ export async function saveChatHistory(messages: ChatMessage[]): Promise<void> {
 
 export async function loadOverlaySettings(): Promise<OverlaySettings> {
   const saved = await kvGet<OverlaySettings>(KEYS.SETTINGS);
-  return saved ? { ...DEFAULT_OVERLAY_SETTINGS, ...saved } : DEFAULT_OVERLAY_SETTINGS;
+  const merged = saved ? { ...DEFAULT_OVERLAY_SETTINGS, ...saved } : DEFAULT_OVERLAY_SETTINGS;
+  return {
+    ...merged,
+    toggleShortcut:
+      safeTrimmedString(merged.toggleShortcut) || DEFAULT_OVERLAY_SETTINGS.toggleShortcut,
+  };
 }
 
 export async function saveOverlaySettings(settings: OverlaySettings): Promise<void> {

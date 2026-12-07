@@ -1,4 +1,9 @@
 import type { ResumeProfile, ResumeProject } from '../types';
+import {
+  normalizeResumeProjects,
+  normalizeStringList,
+  safeTrimmedString,
+} from './profileSanitizer.ts';
 
 export interface ImportedLinkData {
   fullName?: string;
@@ -233,8 +238,8 @@ export function mergeProfileWithImportedLinks(
     sourceLinks?: string[];
   }
 ): ResumeProfile {
-  const baseRaw = stripImportedContextBlock(existing?.rawText || '');
-  const highlights = imported.highlightsText.trim();
+  const baseRaw = stripImportedContextBlock(safeTrimmedString(existing?.rawText));
+  const highlights = safeTrimmedString(imported.highlightsText);
   const contextBlock = highlights
     ? `${CONTEXT_START}\n${highlights}\n${CONTEXT_END}`
     : '';
@@ -242,73 +247,57 @@ export function mergeProfileWithImportedLinks(
   const mergedRawText = [baseRaw, contextBlock].filter(Boolean).join('\n\n').slice(0, 15000);
 
   // Deduplicate skills case-insensitively while preserving order
-  const skillMap = new Map<string, string>();
-  for (const s of [...(existing?.coreSkills || []), ...(imported.coreSkills || [])]) {
-    const clean = s.trim();
-    if (!clean) continue;
-    const key = clean.toLowerCase();
-    if (!skillMap.has(key)) {
-      skillMap.set(key, clean);
-    }
-  }
+  const mergedSkills = normalizeStringList(
+    [
+      ...normalizeStringList(existing?.coreSkills, 24),
+      ...normalizeStringList(imported.coreSkills, 24),
+    ],
+    24
+  );
 
   // Deduplicate projects by normalized lowercase name, preferring richer entries
   const projectMap = new Map<string, ResumeProject>();
-  for (const p of existing?.projects || []) {
-    const name = p.name?.trim();
-    if (!name) continue;
-    projectMap.set(name.toLowerCase(), {
-      name,
-      impact: p.impact?.trim() || '',
-      techStack: Array.isArray(p.techStack) ? p.techStack : [],
-    });
+  for (const p of normalizeResumeProjects(existing?.projects, 12)) {
+    const key = p.name.toLowerCase();
+    projectMap.set(key, p);
   }
-  for (const p of imported.projects || []) {
-    const name = p.name?.trim();
-    if (!name) continue;
-    const key = name.toLowerCase();
+  for (const p of normalizeResumeProjects(imported.projects, 12)) {
+    const key = p.name.toLowerCase();
     const prev = projectMap.get(key);
     if (!prev) {
-      projectMap.set(key, {
-        name,
-        impact: p.impact?.trim() || '',
-        techStack: Array.isArray(p.techStack) ? p.techStack : [],
-      });
+      projectMap.set(key, p);
     } else {
       projectMap.set(key, {
         name: prev.name,
-        impact: prev.impact || p.impact?.trim() || '',
-        techStack: Array.from(
-          new Set([...(prev.techStack || []), ...(Array.isArray(p.techStack) ? p.techStack : [])])
-        ),
+        impact: prev.impact || p.impact || '',
+        techStack: normalizeStringList([...prev.techStack, ...p.techStack], 12),
       });
     }
   }
 
-  const existingName = existing?.fullName?.trim();
+  const existingName = safeTrimmedString(existing?.fullName);
   const resolvedName =
     existingName && existingName.toLowerCase() !== 'candidate'
       ? existingName
-      : imported.fullName?.trim() || existingName || 'Candidate';
+      : safeTrimmedString(imported.fullName) || existingName || 'Candidate';
 
-  const existingRole = existing?.targetRole?.trim();
+  const existingRole = safeTrimmedString(existing?.targetRole);
   const resolvedRole =
     existingRole && existingRole.toLowerCase() !== 'software engineer'
       ? existingRole
-      : imported.targetRole?.trim() || existingRole || 'Software Engineer';
+      : safeTrimmedString(imported.targetRole) || existingRole || 'Software Engineer';
 
-  const resolvedSummary = existing?.summary?.trim()
-    ? existing.summary.trim()
-    : imported.summary?.trim() || '';
+  const resolvedSummary = safeTrimmedString(existing?.summary) || safeTrimmedString(imported.summary);
 
   return {
-    id: existing?.id || `resume-${Date.now()}`,
+    id: safeTrimmedString(existing?.id) || `resume-${Date.now()}`,
     fullName: resolvedName,
     targetRole: resolvedRole,
-    yearsExperience: existing?.yearsExperience?.trim() || imported.yearsExperience?.trim() || '',
+    yearsExperience:
+      safeTrimmedString(existing?.yearsExperience) || safeTrimmedString(imported.yearsExperience),
     rawText: mergedRawText,
     summary: resolvedSummary,
-    coreSkills: Array.from(skillMap.values()).slice(0, 24),
+    coreSkills: mergedSkills,
     projects: Array.from(projectMap.values()).slice(0, 12),
     githubUrl: meta.githubUrl ?? existing?.githubUrl,
     portfolioUrl: meta.portfolioUrl ?? existing?.portfolioUrl,

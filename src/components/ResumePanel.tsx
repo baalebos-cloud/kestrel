@@ -29,6 +29,13 @@ import {
   type ImportedSourceStatus,
 } from '../utils/linkImporter';
 import { computeResumeJobOverlap } from '../utils/jobDescription';
+import {
+  normalizeResumeProjects,
+  normalizeStringList,
+  safeTrimmedString,
+  sanitizeJobDescriptionProfile,
+  sanitizeResumeProfile,
+} from '../utils/profileSanitizer';
 
 interface ResumePanelProps {
   profile: ResumeProfile | null;
@@ -105,15 +112,16 @@ export const ResumePanel: React.FC<ResumePanelProps> = ({
   const jdFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const applyProfileToForm = (p: ResumeProfile) => {
-    setFullName(p.fullName);
-    setTargetRole(p.targetRole);
-    setYearsExperience(p.yearsExperience);
-    setRawText(p.rawText);
-    setSummary(p.summary);
-    setSkillsInput(p.coreSkills.join(', '));
-    setProjects(p.projects);
-    if (p.githubUrl !== undefined) setGithubUrl(p.githubUrl || '');
-    if (p.portfolioUrl !== undefined) setPortfolioUrl(p.portfolioUrl || '');
+    const clean = sanitizeResumeProfile(p);
+    setFullName(clean.fullName);
+    setTargetRole(clean.targetRole);
+    setYearsExperience(clean.yearsExperience);
+    setRawText(clean.rawText);
+    setSummary(clean.summary);
+    setSkillsInput(clean.coreSkills.join(', '));
+    setProjects(clean.projects);
+    if (p.githubUrl !== undefined) setGithubUrl(safeTrimmedString(p.githubUrl));
+    if (p.portfolioUrl !== undefined) setPortfolioUrl(safeTrimmedString(p.portfolioUrl));
   };
 
   const formatJsonResumeToText = (obj: Record<string, unknown>): string => {
@@ -163,26 +171,17 @@ export const ResumePanel: React.FC<ResumePanelProps> = ({
       if (!res.ok) {
         throw new Error(data.error || 'Resume extraction failed.');
       }
-      const p = data.profile || {};
-      const cleanRawText =
-        typeof p.extractedText === 'string' && p.extractedText.trim().length > 20
-          ? p.extractedText.trim()
-          : payload.rawText || rawText;
-
-      const next: ResumeProfile = {
+      const next = sanitizeResumeProfile(data.profile, {
         id: profile?.id || `resume-${Date.now()}`,
-        fullName: p.fullName || fullName || 'Candidate',
-        targetRole: p.targetRole || targetRole || 'Software Engineer',
-        yearsExperience: p.yearsExperience || yearsExperience || '',
-        rawText: cleanRawText,
-        summary: p.summary || summary,
-        coreSkills: Array.isArray(p.coreSkills) ? p.coreSkills : [],
-        projects: Array.isArray(p.projects) ? p.projects : [],
-        githubUrl: githubUrl.trim() || profile?.githubUrl,
-        portfolioUrl: portfolioUrl.trim() || profile?.portfolioUrl,
+        fullName: safeTrimmedString(fullName) || 'Candidate',
+        targetRole: safeTrimmedString(targetRole) || 'Software Engineer',
+        yearsExperience: safeTrimmedString(yearsExperience),
+        rawText: safeTrimmedString(payload.rawText) || safeTrimmedString(rawText),
+        summary: safeTrimmedString(summary),
+        githubUrl: safeTrimmedString(githubUrl) || profile?.githubUrl,
+        portfolioUrl: safeTrimmedString(portfolioUrl) || profile?.portfolioUrl,
         sourceLinks: profile?.sourceLinks,
-        updatedAt: Date.now(),
-      };
+      });
       applyProfileToForm(next);
       onSaveProfile(next);
       setStatusMessage('Resume parsed into clean text and highlights, saved locally.');
@@ -250,18 +249,15 @@ export const ResumePanel: React.FC<ResumePanelProps> = ({
         rawText.trim() || summary.trim() || fullName.trim() || projects.length > 0
           ? {
               id: profile?.id || `resume-${Date.now()}`,
-              fullName: fullName.trim() || profile?.fullName || 'Candidate',
-              targetRole: targetRole.trim() || profile?.targetRole || 'Software Engineer',
-              yearsExperience: yearsExperience.trim() || profile?.yearsExperience || '',
-              rawText,
-              summary,
-              coreSkills: skillsInput
-                .split(',')
-                .map((s) => s.trim())
-                .filter(Boolean),
-              projects: projects.filter((p) => p.name.trim()),
-              githubUrl: githubUrl.trim() || profile?.githubUrl,
-              portfolioUrl: portfolioUrl.trim() || profile?.portfolioUrl,
+              fullName: safeTrimmedString(fullName) || safeTrimmedString(profile?.fullName) || 'Candidate',
+              targetRole: safeTrimmedString(targetRole) || safeTrimmedString(profile?.targetRole) || 'Software Engineer',
+              yearsExperience: safeTrimmedString(yearsExperience) || safeTrimmedString(profile?.yearsExperience),
+              rawText: safeTrimmedString(rawText),
+              summary: safeTrimmedString(summary),
+              coreSkills: normalizeStringList(skillsInput, 24),
+              projects: normalizeResumeProjects(projects, 12),
+              githubUrl: safeTrimmedString(githubUrl) || profile?.githubUrl,
+              portfolioUrl: safeTrimmedString(portfolioUrl) || profile?.portfolioUrl,
               sourceLinks: profile?.sourceLinks,
               updatedAt: Date.now(),
             }
@@ -448,17 +444,10 @@ export const ResumePanel: React.FC<ResumePanelProps> = ({
       if (!res.ok || !data.jobDescription) {
         throw new Error(data.error || 'Job description extraction failed.');
       }
-      const nextJd: JobDescriptionProfile = {
+      const nextJd = sanitizeJobDescriptionProfile(data.jobDescription, {
         id: jobDescription?.id || `jd-${Date.now()}`,
-        jobTitle: data.jobDescription.jobTitle,
-        companyName: data.jobDescription.companyName,
-        sourceUrl: data.jobDescription.sourceUrl || jdUrl.trim() || undefined,
-        rawText: data.jobDescription.rawText,
-        mustHaveSkills: data.jobDescription.mustHaveSkills,
-        keyResponsibilities: data.jobDescription.keyResponsibilities,
-        focusSummary: data.jobDescription.focusSummary,
-        updatedAt: Date.now(),
-      };
+        sourceUrl: safeTrimmedString(jdUrl) || undefined,
+      });
       setJdTitle(nextJd.jobTitle);
       setJdCompany(nextJd.companyName);
       if (nextJd.sourceUrl) setJdUrl(nextJd.sourceUrl);
@@ -677,25 +666,23 @@ export const ResumePanel: React.FC<ResumePanelProps> = ({
     setErrorMessage(null);
     setStatusMessage(null);
 
-    if (!rawText.trim() && !summary.trim()) {
+    if (!safeTrimmedString(rawText) && !safeTrimmedString(summary)) {
       setErrorMessage('Please enter your resume text or professional summary before saving.');
       return;
     }
 
+    const cleanRaw = safeTrimmedString(rawText);
     const next: ResumeProfile = {
       id: profile?.id || `resume-${Date.now()}`,
-      fullName: fullName.trim() || 'Candidate',
-      targetRole: targetRole.trim() || 'Software Engineer',
-      yearsExperience: yearsExperience.trim(),
-      rawText: rawText.trim(),
-      summary: summary.trim() || rawText.trim().slice(0, 260),
-      coreSkills: skillsInput
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean),
-      projects: projects.filter((p) => p.name.trim()),
-      githubUrl: githubUrl.trim() || undefined,
-      portfolioUrl: portfolioUrl.trim() || undefined,
+      fullName: safeTrimmedString(fullName) || 'Candidate',
+      targetRole: safeTrimmedString(targetRole) || 'Software Engineer',
+      yearsExperience: safeTrimmedString(yearsExperience),
+      rawText: cleanRaw,
+      summary: safeTrimmedString(summary) || cleanRaw.slice(0, 260),
+      coreSkills: normalizeStringList(skillsInput, 24),
+      projects: normalizeResumeProjects(projects, 12),
+      githubUrl: safeTrimmedString(githubUrl) || undefined,
+      portfolioUrl: safeTrimmedString(portfolioUrl) || undefined,
       sourceLinks: profile?.sourceLinks,
       updatedAt: Date.now(),
     };

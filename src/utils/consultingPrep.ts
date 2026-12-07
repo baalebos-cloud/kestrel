@@ -4,6 +4,7 @@ import type {
   InterviewMode,
   QuestionCategory,
 } from '../types';
+import { normalizeStringList, safeTrimmedString } from './profileSanitizer.ts';
 
 export function buildConsultingContextBlock(
   brief?: Partial<ConsultingBrief> | null,
@@ -13,28 +14,30 @@ export function buildConsultingContextBlock(
   const parts: string[] = [];
   const compact = Boolean(options.compact);
 
-  if (brief.clientTopic?.trim()) parts.push(`Engagement Topic: ${brief.clientTopic.trim()}`);
-  if (brief.targetCompanies?.trim()) {
-    parts.push(`Target Companies / Landscape: ${brief.targetCompanies.trim()}`);
-  }
-  if (brief.hourlyRate?.trim()) parts.push(`Consultant Rate Target: ${brief.hourlyRate.trim()}`);
-  if (brief.advisorSummary?.trim()) {
-    parts.push(`Advisory Focus: ${brief.advisorSummary.trim()}`);
-  }
-  const hasStructured =
-    Boolean(brief.clientTopic?.trim() && brief.targetCompanies?.trim()) ||
-    (Array.isArray(brief.prepTalkingPoints) && brief.prepTalkingPoints.length > 0);
+  const clientTopic = safeTrimmedString(brief.clientTopic);
+  const targetCompanies = safeTrimmedString(brief.targetCompanies);
+  const hourlyRate = safeTrimmedString(brief.hourlyRate);
+  const advisorSummary = safeTrimmedString(brief.advisorSummary);
+  const prepTalkingPoints = normalizeStringList(brief.prepTalkingPoints, compact ? 4 : 6);
+  const rawBrief = safeTrimmedString(brief.rawBrief);
 
-  if (Array.isArray(brief.prepTalkingPoints) && brief.prepTalkingPoints.length > 0) {
+  if (clientTopic) parts.push(`Engagement Topic: ${clientTopic}`);
+  if (targetCompanies) {
+    parts.push(`Target Companies / Landscape: ${targetCompanies}`);
+  }
+  if (hourlyRate) parts.push(`Consultant Rate Target: ${hourlyRate}`);
+  if (advisorSummary) {
+    parts.push(`Advisory Focus: ${advisorSummary}`);
+  }
+  const hasStructured = Boolean(clientTopic && targetCompanies) || prepTalkingPoints.length > 0;
+
+  if (prepTalkingPoints.length > 0) {
     parts.push(
-      `Prepared Talking Points:\n${brief.prepTalkingPoints
-        .slice(0, compact ? 4 : 6)
-        .map((pt) => `- ${pt}`)
-        .join('\n')}`
+      `Prepared Talking Points:\n${prepTalkingPoints.map((pt) => `- ${pt}`).join('\n')}`
     );
   }
-  if (brief.rawBrief?.trim() && (!compact || !hasStructured)) {
-    parts.push(`Client Email / Brief Excerpt:\n${brief.rawBrief.trim().slice(0, compact ? 900 : 2200)}`);
+  if (rawBrief && (!compact || !hasStructured)) {
+    parts.push(`Client Email / Brief Excerpt:\n${rawBrief.slice(0, compact ? 900 : 2200)}`);
   }
   if (parts.length === 0) return '';
   parts.push(
@@ -92,8 +95,9 @@ export function getQuickPromptsForEngagement(
   brief?: ConsultingBrief | null
 ): Array<{ label: string; mode: InterviewMode; question: string }> {
   if (engagementType === 'consulting') {
-    const companies = brief?.targetCompanies?.trim() || 'Prime Intellect, Applied Compute, and Tinker';
-    const topic = brief?.clientTopic?.trim() || 'AI inference infrastructure providers';
+    const companies =
+      safeTrimmedString(brief?.targetCompanies) || 'Prime Intellect, Applied Compute, and Tinker';
+    const topic = safeTrimmedString(brief?.clientTopic) || 'AI inference infrastructure providers';
     return [
       {
         label: 'Vendor Landscape',

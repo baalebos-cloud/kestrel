@@ -16,7 +16,8 @@ export async function extractPdfTextFromBase64(base64Data: string): Promise<stri
   if (buffer.byteLength === 0) return '';
 
   const { text } = await extractText(new Uint8Array(buffer), { mergePages: true });
-  return (text || '')
+  const normalizedText = Array.isArray(text) ? text.join('\n') : String(text || '');
+  return normalizedText
     .replace(/\r\n/g, '\n')
     .replace(/[ \t]+\n/g, '\n')
     .replace(/\n{3,}/g, '\n\n')

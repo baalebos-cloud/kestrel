@@ -25,6 +25,12 @@ import {
 } from './src/utils/consultingPrep.ts';
 import { buildJobDescriptionContextBlock } from './src/utils/jobDescription.ts';
 import {
+  normalizeResumeProjects,
+  normalizeStringList,
+  safeTrimmedString,
+  sanitizeResumeProfile,
+} from './src/utils/profileSanitizer.ts';
+import {
   ProviderCooldownTracker,
   withModelFailover,
 } from './src/utils/modelFailover.ts';
@@ -215,31 +221,32 @@ function buildResumeContextBlock(
     return 'No candidate resume uploaded yet. Provide crisp, senior-level general engineering examples.';
   }
   const compact = Boolean(options.compact);
-  const projectLines = (resume.projects || [])
-    .slice(0, compact ? 5 : 8)
+  const safeProjects = normalizeResumeProjects(resume.projects, compact ? 5 : 8);
+  const safeSkills = normalizeStringList(resume.coreSkills, compact ? 14 : 24);
+  const safeSummary = safeTrimmedString(resume.summary);
+  const safeRawText = safeTrimmedString(resume.rawText);
+  const projectLines = safeProjects
     .map(
       (p) =>
-        `- ${p.name}: ${p.impact}${p.techStack?.length ? ` [${p.techStack.join(', ')}]` : ''}`
+        `- ${p.name}: ${p.impact}${p.techStack.length ? ` [${p.techStack.join(', ')}]` : ''}`
     )
     .join('\n');
 
   const hasStructured =
-    Boolean(resume.summary?.trim()) ||
-    Boolean(resume.coreSkills?.length && resume.coreSkills.length >= 3) ||
-    Boolean(resume.projects?.length);
+    Boolean(safeSummary) ||
+    safeSkills.length >= 3 ||
+    safeProjects.length > 0;
 
   return [
-    `Candidate: ${resume.fullName || 'Candidate'}`,
-    `Target Role: ${resume.targetRole || 'Software Engineer'}`,
-    !compact && resume.githubUrl ? `GitHub: ${resume.githubUrl}` : '',
-    !compact && resume.portfolioUrl ? `Portfolio: ${resume.portfolioUrl}` : '',
-    resume.summary ? `Summary: ${resume.summary}` : '',
-    resume.coreSkills?.length
-      ? `Core Skills: ${resume.coreSkills.slice(0, compact ? 14 : 24).join(', ')}`
-      : '',
+    `Candidate: ${safeTrimmedString(resume.fullName) || 'Candidate'}`,
+    `Target Role: ${safeTrimmedString(resume.targetRole) || 'Software Engineer'}`,
+    !compact && resume.githubUrl ? `GitHub: ${safeTrimmedString(resume.githubUrl)}` : '',
+    !compact && resume.portfolioUrl ? `Portfolio: ${safeTrimmedString(resume.portfolioUrl)}` : '',
+    safeSummary ? `Summary: ${safeSummary}` : '',
+    safeSkills.length ? `Core Skills: ${safeSkills.join(', ')}` : '',
     projectLines ? `Key Projects & Repositories:\n${projectLines}` : '',
-    resume.rawText && (!compact || !hasStructured)
-      ? `Resume & Portfolio Excerpt:\n${resume.rawText.slice(0, compact ? 1200 : 5000)}`
+    safeRawText && (!compact || !hasStructured)
+      ? `Resume & Portfolio Excerpt:\n${safeRawText.slice(0, compact ? 1200 : 5000)}`
       : '',
   ]
     .filter(Boolean)
@@ -666,13 +673,17 @@ async function createApp() {
       });
 
       const parsed = safeParseJsonServer<Record<string, unknown>>(rawResponseText, {});
-      if (
-        extractedPdfText &&
-        (typeof parsed.extractedText !== 'string' || parsed.extractedText.trim().length < 20)
-      ) {
-        parsed.extractedText = extractedPdfText.slice(0, 12000);
-      }
-      res.json({ profile: parsed, modelUsed });
+      const sanitized = sanitizeResumeProfile(parsed, {
+        targetRole: targetRole ? safeTrimmedString(targetRole) : undefined,
+        rawText: extractedPdfText || safeTrimmedString(rawText),
+      });
+      res.json({
+        profile: {
+          ...sanitized,
+          extractedText: sanitized.rawText,
+        },
+        modelUsed,
+      });
     } catch (err) {
       const { status, message } = formatGeminiError(err);
       res.status(status).json({ error: message });
@@ -928,34 +939,27 @@ async function createApp() {
       const finalModelUsed = initialModel;
       const imported = safeParseJsonServer<ExtractedLinksShape>(primaryRawText, {});
 
-      const resolvedSkills = Array.from(
-        new Set([
-          ...(Array.isArray(imported.coreSkills) ? imported.coreSkills : []),
-          ...fallbackSkillsPool,
-        ].map((s) => s.trim()).filter(Boolean))
-      ).slice(0, 18);
+      const resolvedSkills = normalizeStringList(
+        [...normalizeStringList(imported.coreSkills, 24), ...fallbackSkillsPool],
+        18
+      );
 
       const fallbackProjByName = new Map(
         fallbackProjectsPool.map((p) => [p.name.toLowerCase(), p])
       );
-      const aiProjects = (Array.isArray(imported.projects) ? imported.projects : [])
-        .filter((p) => p?.name?.trim())
-        .map((p) => {
-          const fb = fallbackProjByName.get(p.name.trim().toLowerCase());
-          return {
-            name: p.name.trim(),
-            impact:
-              p.impact?.trim() ||
-              fb?.impact ||
-              `Project showcased in candidate portfolio/GitHub${
-                p.techStack?.length ? ` built with ${p.techStack.join(', ')}` : ''
-              }`,
-            techStack:
-              Array.isArray(p.techStack) && p.techStack.length > 0
-                ? p.techStack
-                : fb?.techStack || [],
-          };
-        });
+      const aiProjects = normalizeResumeProjects(imported.projects, 12).map((p) => {
+        const fb = fallbackProjByName.get(p.name.toLowerCase());
+        return {
+          name: p.name,
+          impact:
+            p.impact ||
+            fb?.impact ||
+            `Project showcased in candidate portfolio/GitHub${
+              p.techStack.length ? ` built with ${p.techStack.join(', ')}` : ''
+            }`,
+          techStack: p.techStack.length > 0 ? p.techStack : fb?.techStack || [],
+        };
+      });
 
       // Supplement with GitHub repository metadata if fewer than 4 projects were extracted
       const seenProjNames = new Set(aiProjects.map((p) => p.name.toLowerCase()));
@@ -969,7 +973,7 @@ async function createApp() {
       }
 
       const resolvedSummary =
-        imported.summary?.trim() ||
+        safeTrimmedString(imported.summary) ||
         `Builder showcasing projects across ${resolvedSkills.slice(0, 5).join(', ') || 'software engineering'} (${allUrls.join(', ')}).`;
 
       const highlightsLines = [
@@ -990,9 +994,9 @@ async function createApp() {
 
       res.json({
         imported: {
-          fullName: imported.fullName?.trim() || fallbackFullName || '',
-          targetRole: imported.targetRole?.trim() || '',
-          yearsExperience: imported.yearsExperience?.trim() || '',
+          fullName: safeTrimmedString(imported.fullName) || fallbackFullName || '',
+          targetRole: safeTrimmedString(imported.targetRole),
+          yearsExperience: safeTrimmedString(imported.yearsExperience),
           summary: resolvedSummary,
           coreSkills: resolvedSkills,
           projects: resolvedProjects,
@@ -1127,19 +1131,21 @@ Rules:
 
       res.json({
         prep: {
-          clientTopic: parsed.clientTopic?.trim() || clientTopic?.trim() || 'Technical Advisory Call',
-          targetCompanies: parsed.targetCompanies?.trim() || targetCompanies?.trim() || '',
+          clientTopic:
+            safeTrimmedString(parsed.clientTopic) ||
+            safeTrimmedString(clientTopic) ||
+            'Technical Advisory Call',
+          targetCompanies:
+            safeTrimmedString(parsed.targetCompanies) || safeTrimmedString(targetCompanies),
           recommendedRateRange:
-            parsed.recommendedRateRange?.trim() ||
-            hourlyRate?.trim() ||
+            safeTrimmedString(parsed.recommendedRateRange) ||
+            safeTrimmedString(hourlyRate) ||
             '$250–$400/hr (expert network benchmark for Cloud/MLOps specialists)',
           advisorSummary:
-            parsed.advisorSummary?.trim() ||
+            safeTrimmedString(parsed.advisorSummary) ||
             'Independent technical perspective grounded in cloud, DevOps, and AI infrastructure architecture.',
-          prepTalkingPoints: Array.isArray(parsed.prepTalkingPoints)
-            ? parsed.prepTalkingPoints.map(String).filter(Boolean).slice(0, 6)
-            : [],
-          replyDraft: parsed.replyDraft?.trim() || '',
+          prepTalkingPoints: normalizeStringList(parsed.prepTalkingPoints, 6),
+          replyDraft: safeTrimmedString(parsed.replyDraft),
         },
         modelUsed,
       });
@@ -1310,23 +1316,24 @@ Rules:
         extractedText?: string;
       }>(rawJdText, {});
 
+      const cleanExtractedJd = safeTrimmedString(parsed.extractedText);
       res.json({
         jobDescription: {
-          jobTitle: parsed.jobTitle?.trim() || jobTitle?.trim() || 'Target Engineering Role',
-          companyName: parsed.companyName?.trim() || companyName?.trim() || '',
+          jobTitle:
+            safeTrimmedString(parsed.jobTitle) ||
+            safeTrimmedString(jobTitle) ||
+            'Target Engineering Role',
+          companyName:
+            safeTrimmedString(parsed.companyName) || safeTrimmedString(companyName),
           sourceUrl: resolvedUrl || undefined,
           rawText:
-            (parsed.extractedText?.trim().length || 0) > 40
-              ? parsed.extractedText!.trim()
+            cleanExtractedJd.length > 40
+              ? cleanExtractedJd
               : combinedText || extractedPdfText.slice(0, 10000),
-          mustHaveSkills: Array.isArray(parsed.mustHaveSkills)
-            ? parsed.mustHaveSkills.map(String).filter(Boolean).slice(0, 16)
-            : [],
-          keyResponsibilities: Array.isArray(parsed.keyResponsibilities)
-            ? parsed.keyResponsibilities.map(String).filter(Boolean).slice(0, 6)
-            : [],
+          mustHaveSkills: normalizeStringList(parsed.mustHaveSkills, 16),
+          keyResponsibilities: normalizeStringList(parsed.keyResponsibilities, 6),
           focusSummary:
-            parsed.focusSummary?.trim() ||
+            safeTrimmedString(parsed.focusSummary) ||
             'Emphasize production ownership, scalable systems impact, and concrete alignment with the listed stack.',
         },
         modelUsed,

@@ -40,7 +40,8 @@ function canonicalBaseKey(e: KeyEventLike): string | null {
 }
 
 export function normalizeShortcutCombo(combo: string): string {
-  const parts = combo
+  const safeCombo = typeof combo === 'string' ? combo : '';
+  const parts = safeCombo
     .split('+')
     .map((p) => p.trim())
     .filter(Boolean);
