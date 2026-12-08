@@ -119,40 +119,97 @@ export function sanitizeResumeProfile(
   raw: unknown,
   fallback?: Partial<ResumeProfile> | null
 ): ResumeProfile {
-  const rec = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+  let root = Array.isArray(raw) ? raw[0] : raw;
+  let rec = (root && typeof root === 'object' ? root : {}) as Record<string, unknown>;
 
-  const extractedText = safeTrimmedString(rec.extractedText ?? rec.rawText);
+  for (const wrapperKey of ['profile', 'resume', 'candidate', 'data', 'result']) {
+    const inner = rec[wrapperKey];
+    if (inner && typeof inner === 'object' && !Array.isArray(inner)) {
+      rec = { ...rec, ...(inner as Record<string, unknown>) };
+      break;
+    }
+  }
+  const basics =
+    rec.basics && typeof rec.basics === 'object' && !Array.isArray(rec.basics)
+      ? (rec.basics as Record<string, unknown>)
+      : undefined;
+
+  const extractedText = safeTrimmedString(
+    rec.extractedText ?? rec.extracted_text ?? rec.rawText ?? rec.raw_text
+  );
   const fallbackRaw = safeTrimmedString(fallback?.rawText);
   const rawText =
     extractedText.length > 20 ? extractedText : fallbackRaw || extractedText;
 
+  const rawSkills =
+    rec.coreSkills ??
+    rec.core_skills ??
+    rec.skills ??
+    rec.technologies ??
+    rec.techStack ??
+    rec.tech_stack;
+
+  const rawProjects =
+    rec.projects ?? rec.keyProjects ?? rec.key_projects ?? rec.work;
+
   return {
     id: safeTrimmedString(rec.id, safeTrimmedString(fallback?.id, `resume-${Date.now()}`)),
     fullName: safeTrimmedString(
-      rec.fullName ?? rec.name,
+      rec.fullName ??
+        rec.full_name ??
+        rec.candidateName ??
+        rec.candidate_name ??
+        rec.name ??
+        basics?.name,
       safeTrimmedString(fallback?.fullName, 'Candidate')
     ),
     targetRole: safeTrimmedString(
-      rec.targetRole ?? rec.role,
+      rec.targetRole ??
+        rec.target_role ??
+        rec.role ??
+        rec.title ??
+        rec.headline ??
+        rec.jobTitle ??
+        rec.job_title ??
+        basics?.label,
       safeTrimmedString(fallback?.targetRole, 'Software Engineer')
     ),
     yearsExperience: safeTrimmedString(
-      rec.yearsExperience ?? rec.experience,
+      rec.yearsExperience ??
+        rec.years_experience ??
+        rec.yearsOfExperience ??
+        rec.experience,
       safeTrimmedString(fallback?.yearsExperience)
     ),
     rawText,
-    summary: safeTrimmedString(rec.summary, safeTrimmedString(fallback?.summary)),
+    summary: safeTrimmedString(
+      rec.summary ??
+        rec.professionalSummary ??
+        rec.professional_summary ??
+        rec.pitch ??
+        rec.bio ??
+        rec.overview ??
+        basics?.summary,
+      safeTrimmedString(fallback?.summary)
+    ),
     coreSkills:
-      rec.coreSkills !== undefined
-        ? normalizeStringList(rec.coreSkills, 24)
+      rawSkills !== undefined
+        ? normalizeStringList(rawSkills, 24)
         : normalizeStringList(fallback?.coreSkills, 24),
     projects:
-      rec.projects !== undefined
-        ? normalizeResumeProjects(rec.projects, 12)
-        : normalizeResumeProjects(fallback?.projects, 12),
-    githubUrl: safeTrimmedString(rec.githubUrl, safeTrimmedString(fallback?.githubUrl)) || undefined,
+      rawProjects !== undefined
+        ? normalizeResumeProjects(rawProjects, 36)
+        : normalizeResumeProjects(fallback?.projects, 36),
+    githubUrl:
+      safeTrimmedString(
+        rec.githubUrl ?? rec.github_url,
+        safeTrimmedString(fallback?.githubUrl)
+      ) || undefined,
     portfolioUrl:
-      safeTrimmedString(rec.portfolioUrl, safeTrimmedString(fallback?.portfolioUrl)) || undefined,
+      safeTrimmedString(
+        rec.portfolioUrl ?? rec.portfolio_url,
+        safeTrimmedString(fallback?.portfolioUrl)
+      ) || undefined,
     sourceLinks: Array.isArray(rec.sourceLinks)
       ? normalizeStringList(rec.sourceLinks, 12)
       : Array.isArray(fallback?.sourceLinks)

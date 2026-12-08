@@ -5,8 +5,10 @@ import type {
   ConsultingBrief,
   EngagementType,
   JobDescriptionProfile,
+  PersonalDatasetEntry,
   ResumeProfile,
 } from '../types';
+import { getAuthHeaders } from '../firebase';
 import { useLiveVoiceCoach } from '../hooks/useAudioPipeline';
 
 interface CoachingChatPanelProps {
@@ -15,6 +17,7 @@ interface CoachingChatPanelProps {
   resume: ResumeProfile | null;
   jobDescription: JobDescriptionProfile | null;
   consultingBrief: ConsultingBrief | null;
+  datasetEntries?: PersonalDatasetEntry[];
   engagementType: EngagementType;
   isOnline: boolean;
 }
@@ -48,6 +51,7 @@ export const CoachingChatPanel: React.FC<CoachingChatPanelProps> = ({
   resume,
   jobDescription,
   consultingBrief,
+  datasetEntries = [],
   engagementType,
   isOnline,
 }) => {
@@ -118,7 +122,7 @@ export const CoachingChatPanel: React.FC<CoachingChatPanelProps> = ({
       const timeoutId = setTimeout(() => controller.abort(), deepThinking ? 26000 : 18000);
       const res = await fetch('/api/interview/chat', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: await getAuthHeaders({ 'Content-Type': 'application/json' }),
         signal: controller.signal,
         body: JSON.stringify({
           history: priorHistory.map((m) => ({ role: m.role, text: m.text })),
@@ -127,6 +131,7 @@ export const CoachingChatPanel: React.FC<CoachingChatPanelProps> = ({
           jobDescription,
           engagementType,
           consultingBrief,
+          datasetEntries,
           deepThinking,
         }),
       });

@@ -4,6 +4,8 @@ export type InterviewMode = 'auto' | 'technical' | 'behavioral' | 'system_design
 
 export type QuestionCategory = 'technical' | 'behavioral' | 'system_design' | 'advisory';
 
+export type DatasetEntryType = 'qa' | 'star';
+
 export interface ResumeProject {
   name: string;
   impact: string;
@@ -50,6 +52,52 @@ export interface JobDescriptionProfile {
   updatedAt: number;
 }
 
+export interface PersonalDatasetEntry {
+  id: string;
+  entryType: DatasetEntryType;
+  category: QuestionCategory;
+  title: string;
+  question: string;
+  answer: string;
+  situation: string;
+  task: string;
+  action: string;
+  result: string;
+  companyOrProject: string;
+  pinnedFacts: string[];
+  tags: string[];
+  triggerPrompts: string[];
+  priorityWeight: number;
+  embedding?: number[];
+  embeddingModel?: string;
+  lexicalTokens?: string[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface DatasetCitation {
+  entryId: string;
+  title: string;
+  entryType: DatasetEntryType;
+  score: number;
+  matchedTerms: string[];
+}
+
+export interface RubricAuditResult {
+  status: 'pending' | 'complete' | 'unavailable';
+  modelUsed: string;
+  auditedAt: number;
+  groundingAdherence: number; // 0 to 3
+  groundingPassed: boolean;
+  questionDirectness: number; // 0 to 3
+  rigorDepth: number; // 0 to 3
+  teleprompterFit: number; // 0 to 3
+  datasetUtilizationRate: number; // 0 to 100
+  overallScore: number; // 0 to 3
+  auditNotes: string[];
+  needsReground: boolean;
+}
+
 export interface DiagramNode {
   id: string;
   label: string;
@@ -93,6 +141,8 @@ export interface CoachingAnswer {
   starBreakdown?: StarBreakdown;
   architectureDiagram?: ArchitectureDiagram;
   coachingTips: string[];
+  citations?: DatasetCitation[];
+  rubricAudit?: RubricAuditResult;
   modelUsed: string;
   deepThinking: boolean;
   source: 'live' | 'offline';
@@ -140,4 +190,12 @@ export interface OverlaySettings {
   engagementType: EngagementType;
   toggleShortcut: string;
   cloakWorkspaceOnHide: boolean;
+}
+
+export interface AuthUserSummary {
+  uid: string;
+  email: string;
+  displayName: string;
+  photoUrl: string;
+  emailVerified: boolean;
 }

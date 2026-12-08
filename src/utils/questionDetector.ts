@@ -1,4 +1,10 @@
-import type { ArchitectureDiagram, CoachingAnswer, QuestionCategory } from '../types';
+import type {
+  ArchitectureDiagram,
+  CoachingAnswer,
+  DatasetCitation,
+  QuestionCategory,
+  RubricAuditResult,
+} from '../types';
 
 const BACKCHANNEL_PHRASES = new Set([
   'ok',
@@ -250,6 +256,13 @@ export function normalizeCoachingAnswer(
     coachingTips: Array.isArray(rawPayload.coachingTips)
       ? rawPayload.coachingTips.map(String).filter(Boolean).slice(0, 4)
       : [],
+    citations: Array.isArray(rawPayload.citations)
+      ? (rawPayload.citations as DatasetCitation[]).slice(0, 5)
+      : undefined,
+    rubricAudit:
+      rawPayload.rubricAudit && typeof rawPayload.rubricAudit === 'object'
+        ? (rawPayload.rubricAudit as RubricAuditResult)
+        : undefined,
     modelUsed,
     deepThinking,
     source,

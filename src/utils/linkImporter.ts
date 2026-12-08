@@ -244,7 +244,7 @@ export function mergeProfileWithImportedLinks(
     ? `${CONTEXT_START}\n${highlights}\n${CONTEXT_END}`
     : '';
 
-  const mergedRawText = [baseRaw, contextBlock].filter(Boolean).join('\n\n').slice(0, 15000);
+  const mergedRawText = [baseRaw, contextBlock].filter(Boolean).join('\n\n').slice(0, 24000);
 
   // Deduplicate skills case-insensitively while preserving order
   const mergedSkills = normalizeStringList(
@@ -257,11 +257,11 @@ export function mergeProfileWithImportedLinks(
 
   // Deduplicate projects by normalized lowercase name, preferring richer entries
   const projectMap = new Map<string, ResumeProject>();
-  for (const p of normalizeResumeProjects(existing?.projects, 12)) {
+  for (const p of normalizeResumeProjects(existing?.projects, 36)) {
     const key = p.name.toLowerCase();
     projectMap.set(key, p);
   }
-  for (const p of normalizeResumeProjects(imported.projects, 12)) {
+  for (const p of normalizeResumeProjects(imported.projects, 36)) {
     const key = p.name.toLowerCase();
     const prev = projectMap.get(key);
     if (!prev) {
@@ -298,7 +298,7 @@ export function mergeProfileWithImportedLinks(
     rawText: mergedRawText,
     summary: resolvedSummary,
     coreSkills: mergedSkills,
-    projects: Array.from(projectMap.values()).slice(0, 12),
+    projects: Array.from(projectMap.values()).slice(0, 36),
     githubUrl: meta.githubUrl ?? existing?.githubUrl,
     portfolioUrl: meta.portfolioUrl ?? existing?.portfolioUrl,
     sourceLinks: meta.sourceLinks ?? existing?.sourceLinks,

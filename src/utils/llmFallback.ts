@@ -1,4 +1,4 @@
-export type FallbackProviderId = 'groq' | 'openai';
+export type FallbackProviderId = 'groq' | 'openai' | 'openrouter';
 
 export interface OpenAiCompatibleProvider {
   id: FallbackProviderId;
@@ -22,6 +22,7 @@ const GROQ_CHAT_CANDIDATES = [
   'llama-3.3-70b-versatile',
   'llama-3.1-8b-instant',
   'meta-llama/llama-4-scout-17b-16e-instruct',
+  'meta-llama/llama-4-maverick-17b-128e-instruct',
   'openai/gpt-oss-120b',
   'qwen/qwen3-32b',
   'openai/gpt-oss-20b',
@@ -32,6 +33,17 @@ const GROQ_AUDIO_CANDIDATES = ['whisper-large-v3-turbo', 'whisper-large-v3'];
 const OPENAI_CHAT_CANDIDATES = ['gpt-4o-mini', 'gpt-4.1-mini', 'gpt-4o', 'gpt-5-mini'];
 
 const OPENAI_AUDIO_CANDIDATES = ['gpt-4o-mini-transcribe', 'whisper-1'];
+
+const OPENROUTER_CHAT_CANDIDATES = [
+  'openai/gpt-4o-mini',
+  'google/gemini-2.5-flash',
+  'meta-llama/llama-3.3-70b-instruct',
+  'anthropic/claude-3.5-haiku',
+  'openrouter/free',
+  'meta-llama/llama-3.3-70b-instruct:free',
+  'google/gemma-3-27b-it:free',
+  'openrouter/auto',
+];
 
 const CACHE_TTL_MS = 10 * 60 * 1000;
 const workingModelCache = new Map<string, { model: string; expiresAt: number }>();
@@ -47,12 +59,25 @@ function getProviderCacheKey(provider: OpenAiCompatibleProvider): string {
   return `${provider.id}:${keyTail}:${provider.chatUrl}`;
 }
 
+function buildProviderHeaders(
+  provider: OpenAiCompatibleProvider,
+  extra?: Record<string, string>
+): Record<string, string> {
+  return {
+    Authorization: `Bearer ${provider.apiKey}`,
+    ...(provider.id === 'openrouter' ? { 'X-Title': 'Kestrel Interview Copilot' } : {}),
+    ...extra,
+  };
+}
+
 export function getConfiguredFallbackProviders(
   env: Record<string, string | undefined> = process.env
 ): OpenAiCompatibleProvider[] {
   const providers: OpenAiCompatibleProvider[] = [];
   const groqKey = env.GROQ_API_KEY?.trim();
   const openaiKey = env.OPENAI_API_KEY?.trim();
+  const openrouterKey = env.OPENROUTER_API_KEY?.trim();
+  const customOpenAiBase = env.OPENAI_BASE_URL?.trim()?.replace(/\/+$/, '');
 
   if (groqKey) {
     const primaryModel = env.GROQ_MODEL?.trim() || 'llama-3.3-70b-versatile';
@@ -71,20 +96,45 @@ export function getConfiguredFallbackProviders(
     });
   }
 
-  if (openaiKey) {
+  const isOpenAiKeyOpenRouter = Boolean(
+    openaiKey && (openaiKey.startsWith('sk-or-') || customOpenAiBase?.includes('openrouter.ai'))
+  );
+
+  if (openaiKey && !isOpenAiKeyOpenRouter) {
+    const base = customOpenAiBase || 'https://api.openai.com/v1';
     const primaryModel = env.OPENAI_MODEL?.trim() || 'gpt-4o-mini';
     const primaryAudio = env.OPENAI_AUDIO_MODEL?.trim() || 'gpt-4o-mini-transcribe';
     providers.push({
       id: 'openai',
       label: 'OpenAI',
       apiKey: openaiKey,
-      chatUrl: 'https://api.openai.com/v1/chat/completions',
-      modelsUrl: 'https://api.openai.com/v1/models',
-      audioUrl: 'https://api.openai.com/v1/audio/transcriptions',
+      chatUrl: `${base}/chat/completions`,
+      modelsUrl: `${base}/models`,
+      audioUrl: `${base}/audio/transcriptions`,
       model: primaryModel,
       fallbackModels: OPENAI_CHAT_CANDIDATES.filter((m) => m !== primaryModel),
       audioModel: primaryAudio,
       fallbackAudioModels: OPENAI_AUDIO_CANDIDATES.filter((m) => m !== primaryAudio),
+    });
+  }
+
+  const resolvedOpenRouterKey = openrouterKey || (isOpenAiKeyOpenRouter ? openaiKey : '');
+  if (resolvedOpenRouterKey) {
+    const primaryModel =
+      env.OPENROUTER_MODEL?.trim() ||
+      (isOpenAiKeyOpenRouter ? env.OPENAI_MODEL?.trim() : '') ||
+      'openai/gpt-4o-mini';
+    providers.push({
+      id: 'openrouter',
+      label: 'OpenRouter',
+      apiKey: resolvedOpenRouterKey,
+      chatUrl: 'https://openrouter.ai/api/v1/chat/completions',
+      modelsUrl: 'https://openrouter.ai/api/v1/models',
+      audioUrl: '',
+      model: primaryModel,
+      fallbackModels: OPENROUTER_CHAT_CANDIDATES.filter((m) => m !== primaryModel),
+      audioModel: '',
+      fallbackAudioModels: [],
     });
   }
 
@@ -110,7 +160,7 @@ export function shouldTriggerProviderFallback(
 
 export function isModelAccessOrNotFoundError(status: number, errBody: string): boolean {
   const lower = errBody.toLowerCase();
-  if (status === 404) return true;
+  if (status === 404 || status === 402) return true;
   if (status === 400 || status === 403) {
     return (
       lower.includes('does not exist') ||
@@ -121,7 +171,10 @@ export function isModelAccessOrNotFoundError(status: number, errBody: string): b
       lower.includes('decommissioned') ||
       lower.includes('deprecated') ||
       lower.includes('invalid model') ||
+      lower.includes('not a valid model id') ||
+      lower.includes('no endpoints found') ||
       lower.includes('unsupported model') ||
+      lower.includes('insufficient credits') ||
       (lower.includes('model') && lower.includes('not found'))
     );
   }
@@ -131,7 +184,31 @@ export function isModelAccessOrNotFoundError(status: number, errBody: string): b
 function isResponseFormatError(status: number, errBody: string): boolean {
   if (status !== 400) return false;
   const lower = errBody.toLowerCase();
-  return lower.includes('response_format') || lower.includes('json_object');
+  return (
+    lower.includes('response_format') ||
+    lower.includes('json_object') ||
+    lower.includes('json_validate_failed') ||
+    lower.includes('validate json') ||
+    lower.includes('failed_generation') ||
+    lower.includes('failed to generate json')
+  );
+}
+
+function stripThinkingTags(raw: string): string {
+  return raw.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+}
+
+function ensureJsonKeywordInMessages(messages: ChatTurnMessage[]): ChatTurnMessage[] {
+  const hasJsonWord = messages.some((m) => m.content.toLowerCase().includes('json'));
+  if (hasJsonWord) return messages;
+  const copy = messages.map((m) => ({ ...m }));
+  const sysIdx = copy.findIndex((m) => m.role === 'system');
+  if (sysIdx !== -1) {
+    copy[sysIdx].content = `${copy[sysIdx].content}\nRespond with valid JSON only.`;
+  } else {
+    copy.unshift({ role: 'system', content: 'Respond with valid JSON only.' });
+  }
+  return copy;
 }
 
 export function filterAndRankChatModels(
@@ -171,15 +248,17 @@ export function filterAndRankChatModels(
     providerId === 'groq'
       ? [
           'llama-3.3-70b-versatile',
+          'llama-3.1-8b-instant',
           'meta-llama/llama-4-scout-17b-16e-instruct',
           'meta-llama/llama-4-maverick-17b-128e-instruct',
-          'llama-3.1-8b-instant',
           'openai/gpt-oss-120b',
           'openai/gpt-oss-20b',
           'qwen/qwen3-32b',
           'moonshotai/kimi-k2-instruct',
           'gemma2-9b-it',
         ]
+      : providerId === 'openrouter'
+      ? OPENROUTER_CHAT_CANDIDATES
       : [
           'gpt-4o-mini',
           'gpt-4.1-mini',
@@ -217,9 +296,7 @@ async function discoverProviderChatModels(
   try {
     const res = await fetchFn(provider.modelsUrl, {
       method: 'GET',
-      headers: {
-        Authorization: `Bearer ${provider.apiKey}`,
-      },
+      headers: buildProviderHeaders(provider),
       signal,
     });
     if (!res.ok) return [];
@@ -336,18 +413,20 @@ export async function completeWithOpenAiCompatibleFallback(
             ? Math.max(opts.maxTokens, 1800)
             : opts.maxTokens
           : undefined;
+        const payloadMessages = allowJsonFormat
+          ? ensureJsonKeywordInMessages(fullMessages)
+          : fullMessages;
 
         try {
           const res = await fetchFn(provider.chatUrl, {
             method: 'POST',
-            headers: {
+            headers: buildProviderHeaders(provider, {
               'Content-Type': 'application/json',
-              Authorization: `Bearer ${provider.apiKey}`,
-            },
+            }),
             signal,
             body: JSON.stringify({
               model: modelToTry,
-              messages: fullMessages,
+              messages: payloadMessages,
               temperature: 0.3,
               ...(effectiveMaxTokens ? { max_tokens: effectiveMaxTokens } : {}),
               ...(allowJsonFormat ? { response_format: { type: 'json_object' } } : {}),
@@ -375,16 +454,19 @@ export async function completeWithOpenAiCompatibleFallback(
               }
               break;
             }
-            candidateQueue.length = 0;
+            if (res.status === 401 || res.status === 429) {
+              candidateQueue.length = 0;
+            }
             throw new Error(`${provider.label} HTTP ${res.status}: ${errBody.slice(0, 200)}`);
           }
 
           const data = (await res.json()) as {
             choices?: Array<{ message?: { content?: string | null } }>;
           };
-          const text = (data.choices?.[0]?.message?.content || '').trim();
+          const rawText = (data.choices?.[0]?.message?.content || '').trim();
+          const text = stripThinkingTags(rawText);
           if (!text) {
-            throw new Error(`${provider.label} returned empty response`);
+            throw new Error(`${provider.label} (${modelToTry}) returned empty response`);
           }
 
           rememberWorkingModel(provider, modelToTry);
@@ -399,14 +481,13 @@ export async function completeWithOpenAiCompatibleFallback(
           }
           const msg = err instanceof Error ? err.message : String(err);
           errors.push(msg);
-          // Break inner format retry loop for non-format errors and move to next provider unless queue grew
           break;
         } finally {
           cleanup();
         }
       }
 
-      if (triedModels.size >= 4) break;
+      if (triedModels.size >= 3) break;
     }
   }
 
@@ -513,10 +594,9 @@ export async function streamWithOpenAiCompatibleFallback(opts: {
       try {
         const res = await fetchFn(provider.chatUrl, {
           method: 'POST',
-          headers: {
+          headers: buildProviderHeaders(provider, {
             'Content-Type': 'application/json',
-            Authorization: `Bearer ${provider.apiKey}`,
-          },
+          }),
           signal,
           body: JSON.stringify({
             model: modelToTry,
@@ -547,10 +627,12 @@ export async function streamWithOpenAiCompatibleFallback(opts: {
                 if (!triedModels.has(m)) candidateQueue.push(m);
               }
             }
-            if (triedModels.size < 4) continue;
+            if (triedModels.size < 3) continue;
             break;
           }
-          candidateQueue.length = 0;
+          if (res.status === 401 || res.status === 429) {
+            candidateQueue.length = 0;
+          }
           throw new Error(`${provider.label} stream HTTP ${res.status}: ${errBody.slice(0, 200)}`);
         }
 
@@ -585,8 +667,7 @@ export async function streamWithOpenAiCompatibleFallback(opts: {
           throw err;
         }
         errors.push(err instanceof Error ? err.message : String(err));
-        // Only try more models on the same provider if they were queued by model access failure
-        if (candidateQueue.length === 0) break;
+        if (candidateQueue.length === 0 || triedModels.size >= 3) break;
       }
     }
   }
@@ -600,7 +681,9 @@ export async function transcribeWithFallbackProviders(opts: {
   providers?: OpenAiCompatibleProvider[];
   fetchImpl?: typeof fetch;
 }): Promise<{ transcript: string; modelUsed: string }> {
-  const providers = opts.providers ?? getConfiguredFallbackProviders();
+  const providers = (opts.providers ?? getConfiguredFallbackProviders()).filter((p) =>
+    Boolean(p.audioUrl)
+  );
   if (providers.length === 0) {
     throw new Error('No Groq or OpenAI fallback API key configured.');
   }
@@ -618,7 +701,7 @@ export async function transcribeWithFallbackProviders(opts: {
 
   for (const provider of providers) {
     const audioModels = Array.from(
-      new Set([provider.audioModel, ...provider.fallbackAudioModels])
+      new Set([provider.audioModel, ...provider.fallbackAudioModels].filter(Boolean))
     );
 
     for (const audioModel of audioModels) {
@@ -629,9 +712,7 @@ export async function transcribeWithFallbackProviders(opts: {
 
         const res = await fetchFn(provider.audioUrl, {
           method: 'POST',
-          headers: {
-            Authorization: `Bearer ${provider.apiKey}`,
-          },
+          headers: buildProviderHeaders(provider),
           signal: AbortSignal.timeout(20000),
           body: form,
         });

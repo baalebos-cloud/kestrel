@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Briefcase,
   Check,
@@ -23,6 +23,7 @@ import type {
   ResumeProject,
 } from '../types';
 import { SAMPLE_RESUME_PROFILE } from '../utils/localDb';
+import { getAuthHeaders } from '../firebase';
 import {
   mergeProfileWithImportedLinks,
   type ImportedLinkData,
@@ -110,6 +111,9 @@ export const ResumePanel: React.FC<ResumePanelProps> = ({
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const jdFileInputRef = useRef<HTMLInputElement | null>(null);
+  const lastSyncedProfileKeyRef = useRef<string>(
+    profile ? `${profile.id}:${profile.updatedAt}` : ''
+  );
 
   const applyProfileToForm = (p: ResumeProfile) => {
     const clean = sanitizeResumeProfile(p);
@@ -123,6 +127,15 @@ export const ResumePanel: React.FC<ResumePanelProps> = ({
     if (p.githubUrl !== undefined) setGithubUrl(safeTrimmedString(p.githubUrl));
     if (p.portfolioUrl !== undefined) setPortfolioUrl(safeTrimmedString(p.portfolioUrl));
   };
+
+  useEffect(() => {
+    if (!profile) return;
+    const key = `${profile.id}:${profile.updatedAt}`;
+    if (key !== lastSyncedProfileKeyRef.current) {
+      lastSyncedProfileKeyRef.current = key;
+      applyProfileToForm(profile);
+    }
+  }, [profile]);
 
   const formatJsonResumeToText = (obj: Record<string, unknown>): string => {
     const lines: string[] = [];
@@ -161,11 +174,16 @@ export const ResumePanel: React.FC<ResumePanelProps> = ({
   }) => {
     setIsParsing(true);
     try {
+      const cleanRoleInput = safeTrimmedString(targetRole);
+      const roleHint =
+        cleanRoleInput && cleanRoleInput.toLowerCase() !== 'software engineer'
+          ? cleanRoleInput
+          : '';
       const res = await fetch('/api/resume/parse', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: await getAuthHeaders({ 'Content-Type': 'application/json' }),
         signal: AbortSignal.timeout(22000),
-        body: JSON.stringify({ ...payload, targetRole }),
+        body: JSON.stringify({ ...payload, ...(roleHint ? { targetRole: roleHint } : {}) }),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -173,8 +191,11 @@ export const ResumePanel: React.FC<ResumePanelProps> = ({
       }
       const next = sanitizeResumeProfile(data.profile, {
         id: profile?.id || `resume-${Date.now()}`,
-        fullName: safeTrimmedString(fullName) || 'Candidate',
-        targetRole: safeTrimmedString(targetRole) || 'Software Engineer',
+        fullName:
+          safeTrimmedString(fullName) && safeTrimmedString(fullName) !== 'Candidate'
+            ? safeTrimmedString(fullName)
+            : 'Candidate',
+        targetRole: roleHint || 'Software Engineer',
         yearsExperience: safeTrimmedString(yearsExperience),
         rawText: safeTrimmedString(payload.rawText) || safeTrimmedString(rawText),
         summary: safeTrimmedString(summary),
@@ -182,9 +203,12 @@ export const ResumePanel: React.FC<ResumePanelProps> = ({
         portfolioUrl: safeTrimmedString(portfolioUrl) || profile?.portfolioUrl,
         sourceLinks: profile?.sourceLinks,
       });
+      lastSyncedProfileKeyRef.current = `${next.id}:${next.updatedAt}`;
       applyProfileToForm(next);
       onSaveProfile(next);
-      setStatusMessage('Resume parsed into clean text and highlights, saved locally.');
+      setStatusMessage(
+        `Extracted ${next.fullName} (${next.coreSkills.length} skills, ${next.projects.length} projects) and saved locally.`
+      );
     } catch (err) {
       const isTimeout =
         err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
@@ -218,7 +242,7 @@ export const ResumePanel: React.FC<ResumePanelProps> = ({
     try {
       const res = await fetch('/api/resume/import-links', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: await getAuthHeaders({ 'Content-Type': 'application/json' }),
         signal: AbortSignal.timeout(22000),
         body: JSON.stringify({
           githubUrl: githubUrl.trim(),
@@ -255,7 +279,7 @@ export const ResumePanel: React.FC<ResumePanelProps> = ({
               rawText: safeTrimmedString(rawText),
               summary: safeTrimmedString(summary),
               coreSkills: normalizeStringList(skillsInput, 24),
-              projects: normalizeResumeProjects(projects, 12),
+              projects: normalizeResumeProjects(projects, 36),
               githubUrl: safeTrimmedString(githubUrl) || profile?.githubUrl,
               portfolioUrl: safeTrimmedString(portfolioUrl) || profile?.portfolioUrl,
               sourceLinks: profile?.sourceLinks,
@@ -316,7 +340,7 @@ export const ResumePanel: React.FC<ResumePanelProps> = ({
     try {
       const res = await fetch('/api/consulting/prep', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: await getAuthHeaders({ 'Content-Type': 'application/json' }),
         signal: AbortSignal.timeout(22000),
         body: JSON.stringify({
           rawBrief: rawBrief.trim(),
@@ -420,7 +444,7 @@ export const ResumePanel: React.FC<ResumePanelProps> = ({
     try {
       const res = await fetch('/api/job/parse', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: await getAuthHeaders({ 'Content-Type': 'application/json' }),
         signal: AbortSignal.timeout(22000),
         body: JSON.stringify({
           ...payload,
@@ -680,7 +704,7 @@ export const ResumePanel: React.FC<ResumePanelProps> = ({
       rawText: cleanRaw,
       summary: safeTrimmedString(summary) || cleanRaw.slice(0, 260),
       coreSkills: normalizeStringList(skillsInput, 24),
-      projects: normalizeResumeProjects(projects, 12),
+      projects: normalizeResumeProjects(projects, 36),
       githubUrl: safeTrimmedString(githubUrl) || undefined,
       portfolioUrl: safeTrimmedString(portfolioUrl) || undefined,
       sourceLinks: profile?.sourceLinks,

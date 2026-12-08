@@ -2,12 +2,15 @@ import React, { useCallback, useEffect, useState } from 'react';
 import {
   Copy,
   Check,
+  Database,
   Eye,
   EyeOff,
   ExternalLink,
   Keyboard,
   Maximize2,
   Minimize2,
+  RotateCcw,
+  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
 } from 'lucide-react';
@@ -29,6 +32,7 @@ interface StealthOverlayHudProps {
   engagementType?: EngagementType;
   onUpdateSettings: (patch: Partial<OverlaySettings>) => void;
   onEscalateDeepThinking: (question: string) => void;
+  onRegroundWithDataset?: (question: string) => void;
   onRecordingShortcutChange?: (recording: boolean) => void;
 }
 
@@ -43,6 +47,7 @@ export const StealthOverlayHud: React.FC<StealthOverlayHudProps> = ({
   engagementType = 'interview',
   onUpdateSettings,
   onEscalateDeepThinking,
+  onRegroundWithDataset,
   onRecordingShortcutChange,
 }) => {
   const [copiedCode, setCopiedCode] = useState(false);
@@ -605,6 +610,131 @@ export const StealthOverlayHud: React.FC<StealthOverlayHudProps> = ({
                   {/* System Design Diagram */}
                   {answer.architectureDiagram && (
                     <ArchitectureDiagramView diagram={answer.architectureDiagram} />
+                  )}
+
+                  {/* Dataset Grounding Citations */}
+                  {answer.citations && answer.citations.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 border-t border-slate-800/80 pt-3 text-xs text-slate-400">
+                      <span className="inline-flex items-center gap-1.5 font-medium text-sky-400">
+                        <Database className="h-3.5 w-3.5" />
+                        Grounded From:
+                      </span>
+                      {answer.citations.map((cit, idx) => (
+                        <React.Fragment key={cit.entryId}>
+                          {idx > 0 && <span aria-hidden="true">·</span>}
+                          <span
+                            className="text-slate-200"
+                            title={
+                              cit.matchedTerms.length > 0
+                                ? `Matched: ${cit.matchedTerms.join(', ')}`
+                                : undefined
+                            }
+                          >
+                            {cit.title}{' '}
+                            <span className="font-mono text-[10px] text-slate-400">
+                              ({cit.entryType === 'star' ? 'STAR' : 'Q&A'})
+                            </span>
+                          </span>
+                        </React.Fragment>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Calibrated Rubric Audit Strip */}
+                  {answer.rubricAudit && (
+                    <div
+                      data-testid="rubric-audit-strip"
+                      className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/80 pt-3 text-xs"
+                    >
+                      {answer.rubricAudit.status === 'pending' && (
+                        <span className="inline-flex items-center gap-1.5 text-slate-400">
+                          <ShieldCheck className="h-3.5 w-3.5 text-sky-400 animate-pulse" />
+                          Running calibrated grounding &amp; rubric audit...
+                        </span>
+                      )}
+
+                      {answer.rubricAudit.status === 'unavailable' && (
+                        <span className="text-slate-500">
+                          Calibrated rubric audit unavailable right now (live answer shown unaudited).
+                        </span>
+                      )}
+
+                      {answer.rubricAudit.status === 'complete' && (
+                        <>
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-slate-300 tabular-nums">
+                            <span className="inline-flex items-center gap-1 font-medium text-slate-200">
+                              <ShieldCheck
+                                className={`h-3.5 w-3.5 ${
+                                  answer.rubricAudit.groundingPassed
+                                    ? 'text-emerald-400'
+                                    : 'text-amber-400'
+                                }`}
+                              />
+                              Rubric
+                            </span>
+                            <span
+                              className={
+                                answer.rubricAudit.groundingPassed
+                                  ? 'text-emerald-400'
+                                  : 'text-rose-400'
+                              }
+                            >
+                              Grounding {answer.rubricAudit.groundingAdherence.toFixed(1)}/3
+                            </span>
+                            <span className="text-slate-400">
+                              Directness{' '}
+                              <span className="text-slate-200">
+                                {answer.rubricAudit.questionDirectness.toFixed(1)}/3
+                              </span>
+                            </span>
+                            <span className="text-slate-400">
+                              Rigor{' '}
+                              <span className="text-slate-200">
+                                {answer.rubricAudit.rigorDepth.toFixed(1)}/3
+                              </span>
+                            </span>
+                            <span className="text-slate-400">
+                              Cadence{' '}
+                              <span className="text-slate-200">
+                                {answer.rubricAudit.teleprompterFit.toFixed(1)}/3
+                              </span>
+                            </span>
+                            {answer.citations && answer.citations.length > 0 && (
+                              <span className="text-slate-400">
+                                Dataset Match{' '}
+                                <span
+                                  className={
+                                    answer.rubricAudit.datasetUtilizationRate >= 50
+                                      ? 'text-emerald-400'
+                                      : 'text-amber-400'
+                                  }
+                                >
+                                  {answer.rubricAudit.datasetUtilizationRate}%
+                                </span>
+                              </span>
+                            )}
+                            {answer.rubricAudit.auditNotes[0] && (
+                              <span className="text-slate-400">
+                                · {answer.rubricAudit.auditNotes[0]}
+                              </span>
+                            )}
+                          </div>
+
+                          {(answer.rubricAudit.needsReground ||
+                            !answer.rubricAudit.groundingPassed) &&
+                            onRegroundWithDataset && (
+                              <button
+                                type="button"
+                                onClick={() => onRegroundWithDataset(answer.question)}
+                                className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-950/30 px-2.5 py-1 text-xs font-medium text-amber-200 transition-colors hover:border-amber-400 hover:text-white whitespace-nowrap"
+                              >
+                                <RotateCcw className="h-3 w-3" />
+                                Re-ground with Dataset
+                              </button>
+                            )}
+                        </>
+                      )}
+                    </div>
                   )}
 
                   {/* Coaching Tips */}

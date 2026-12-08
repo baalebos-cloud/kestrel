@@ -1,0 +1,287 @@
+{
+  "entities": {
+    "UserAccount": {
+      "title": "UserAccount",
+      "description": "Private user account root document owned strictly by the authenticated Firebase user.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 254
+        },
+        "photoUrl": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "migratedLocalVault": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "createdAt", "updatedAt"]
+    },
+    "UserContextDoc": {
+      "title": "UserContextDoc",
+      "description": "User-scoped configuration or profile document (resume, jobDescription, consultingBrief, overlaySettings).",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["resume", "jobDescription", "consultingBrief", "overlaySettings"]
+        },
+        "payload": {
+          "type": "object"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "kind", "payload", "createdAt", "updatedAt"]
+    },
+    "PersonalDatasetEntry": {
+      "title": "PersonalDatasetEntry",
+      "description": "Structured Q&A pair or STAR story bank entry with compact vector embedding and lexical tokens for grounded interview retrieval.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "entryType": {
+          "type": "string",
+          "enum": ["qa", "star"]
+        },
+        "category": {
+          "type": "string",
+          "enum": ["technical", "behavioral", "system_design", "advisory"]
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "question": {
+          "type": "string",
+          "maxLength": 1200
+        },
+        "answer": {
+          "type": "string",
+          "maxLength": 6000
+        },
+        "situation": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "task": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "action": {
+          "type": "string",
+          "maxLength": 3500
+        },
+        "result": {
+          "type": "string",
+          "maxLength": 2500
+        },
+        "companyOrProject": {
+          "type": "string",
+          "maxLength": 200
+        },
+        "pinnedFacts": {
+          "type": "array",
+          "description": "Up to 12 exact metrics or constraints that must remain factual."
+        },
+        "tags": {
+          "type": "array",
+          "description": "Up to 12 skill or topic tags."
+        },
+        "triggerPrompts": {
+          "type": "array",
+          "description": "Up to 10 sample interviewer phrasings matching this entry."
+        },
+        "priorityWeight": {
+          "type": "number"
+        },
+        "embedding": {
+          "type": "array",
+          "description": "Compact normalized 256-dim embedding vector from Gemini Embedding-2."
+        },
+        "embeddingModel": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "lexicalTokens": {
+          "type": "array",
+          "description": "Up to 48 normalized keywords for BM25 lexical matching."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "entryType",
+        "category",
+        "title",
+        "priorityWeight",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CoachingSessionRecord": {
+      "title": "CoachingSessionRecord",
+      "description": "Saved live or practice interview session with transcripts, grounded answers, and calibrated rubric audit scores.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "company": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "role": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 8000
+        },
+        "transcript": {
+          "type": "array"
+        },
+        "answers": {
+          "type": "array"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "title",
+        "company",
+        "role",
+        "notes",
+        "transcript",
+        "answers",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CoachingChatMessage": {
+      "title": "CoachingChatMessage",
+      "description": "Single persisted user or assistant turn in the multi-turn coaching chat.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "role": {
+          "type": "string",
+          "enum": ["user", "assistant"]
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 16000
+        },
+        "modelUsed": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "deepThinking": {
+          "type": "boolean"
+        },
+        "clientTimestamp": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "role", "text", "clientTimestamp", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserAccount" },
+      "description": "Root account metadata strictly readable and writable only by the signed-in owner."
+    },
+    "/users/{userId}/context/{contextId}": {
+      "schema": { "$ref": "#/entities/UserContextDoc" },
+      "description": "Active resume, target job description, consulting call brief, and overlay settings per user."
+    },
+    "/users/{userId}/datasetEntries/{entryId}": {
+      "schema": { "$ref": "#/entities/PersonalDatasetEntry" },
+      "description": "Private Q&A pairs and STAR story banks with compact semantic embeddings per user."
+    },
+    "/users/{userId}/sessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/CoachingSessionRecord" },
+      "description": "Private saved interview sessions, live transcripts, answers, and rubric audits."
+    },
+    "/users/{userId}/chatMessages/{messageId}": {
+      "schema": { "$ref": "#/entities/CoachingChatMessage" },
+      "description": "Private multi-turn coaching chat messages per user."
+    }
+  }
+}

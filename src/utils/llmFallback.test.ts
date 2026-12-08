@@ -265,4 +265,167 @@ describe('llmFallback', () => {
     assert.equal(out.modelUsed, 'groq/whisper-large-v3');
     assert.equal(out.transcript, 'Tell me about caching.');
   });
+
+  it('auto-detects sk-or- keys as OpenRouter and skips them for audio transcription', async () => {
+    const providers = getConfiguredFallbackProviders({
+      GROQ_API_KEY: 'gsk_test',
+      OPENAI_API_KEY: 'sk-or-v1-example-key-78c2',
+    });
+
+    assert.deepEqual(
+      providers.map((p) => ({ id: p.id, label: p.label, chatUrl: p.chatUrl })),
+      [
+        {
+          id: 'groq',
+          label: 'Groq',
+          chatUrl: 'https://api.groq.com/openai/v1/chat/completions',
+        },
+        {
+          id: 'openrouter',
+          label: 'OpenRouter',
+          chatUrl: 'https://openrouter.ai/api/v1/chat/completions',
+        },
+      ]
+    );
+    assert.equal(providers[1].audioUrl, '');
+
+    const calledUrls: string[] = [];
+    const mockFetch: typeof fetch = async (input) => {
+      calledUrls.push(String(input));
+      return new Response('rate limit', { status: 429 });
+    };
+
+    await assert.rejects(
+      () =>
+        transcribeWithFallbackProviders({
+          audioBase64: Buffer.from('fake-audio').toString('base64'),
+          mimeType: 'audio/webm',
+          providers,
+          fetchImpl: mockFetch,
+        }),
+      /Groq audio HTTP 429/
+    );
+    assert.equal(calledUrls.length, 1);
+    assert.ok(calledUrls[0].includes('groq.com'));
+  });
+
+  it('retries Groq without response_format on 400 json_validate_failed and strips <think> tags', async () => {
+    const requests: Array<{ model?: string; hasResponseFormat: boolean }> = [];
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/models')) {
+        return new Response(
+          JSON.stringify({
+            data: [{ id: 'llama-3.1-8b-instant', active: true }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      const body = JSON.parse(String(init?.body || '{}')) as {
+        model?: string;
+        response_format?: unknown;
+      };
+      requests.push({
+        model: body.model,
+        hasResponseFormat: Boolean(body.response_format),
+      });
+
+      if (body.model === 'llama-3.3-70b-versatile') {
+        return new Response(
+          JSON.stringify({
+            error: {
+              message: 'The model `llama-3.3-70b-versatile` does not exist.',
+              code: 'model_not_found',
+            },
+          }),
+          { status: 404, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (body.response_format) {
+        return new Response(
+          JSON.stringify({
+            error: {
+              message: "Failed to validate JSON. Please adjust your prompt.",
+              type: 'invalid_request_error',
+              code: 'json_validate_failed',
+              failed_generation: '',
+            },
+          }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: '<think>reasoning step</think>{"fullName":"Ada Lovelace"}',
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    };
+
+    const res = await completeWithOpenAiCompatibleFallback({
+      messages: [{ role: 'user', content: 'Extract profile' }],
+      jsonMode: true,
+      providers: getConfiguredFallbackProviders({ GROQ_API_KEY: 'gsk_test' }),
+      fetchImpl: mockFetch,
+    });
+
+    assert.equal(res.modelUsed, 'groq/llama-3.1-8b-instant');
+    assert.equal(res.text, '{"fullName":"Ada Lovelace"}');
+    assert.deepEqual(requests, [
+      { model: 'llama-3.3-70b-versatile', hasResponseFormat: true },
+      { model: 'llama-3.1-8b-instant', hasResponseFormat: true },
+      { model: 'llama-3.1-8b-instant', hasResponseFormat: false },
+    ]);
+  });
+
+  it('falls back to free OpenRouter models on HTTP 402 insufficient credits', async () => {
+    const triedModels: string[] = [];
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/models')) {
+        return new Response(
+          JSON.stringify({
+            data: [{ id: 'openrouter/free' }, { id: 'openai/gpt-4o-mini' }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      const body = JSON.parse(String(init?.body || '{}')) as { model?: string };
+      triedModels.push(String(body.model));
+      if (body.model === 'openai/gpt-4o-mini') {
+        return new Response(
+          JSON.stringify({ error: { message: 'Insufficient credits.' } }),
+          { status: 402, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [{ message: { content: '{"summary":"Ready"}' } }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    };
+
+    const res = await completeWithOpenAiCompatibleFallback({
+      messages: [{ role: 'user', content: 'Summarize' }],
+      jsonMode: true,
+      providers: getConfiguredFallbackProviders({
+        OPENAI_API_KEY: 'sk-or-v1-example-key-78c2',
+      }),
+      fetchImpl: mockFetch,
+    });
+
+    assert.equal(res.providerId, 'openrouter');
+    assert.equal(res.modelUsed, 'openrouter/openrouter/free');
+    assert.equal(res.text, '{"summary":"Ready"}');
+    assert.deepEqual(triedModels, ['openai/gpt-4o-mini', 'openrouter/free']);
+  });
 });

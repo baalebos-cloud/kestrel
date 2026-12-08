@@ -3,6 +3,7 @@ import type {
   ConsultingBrief,
   JobDescriptionProfile,
   OverlaySettings,
+  PersonalDatasetEntry,
   ResumeProfile,
   SavedSession,
 } from '../types';
@@ -12,6 +13,7 @@ import {
   sanitizeJobDescriptionProfile,
   sanitizeResumeProfile,
 } from './profileSanitizer';
+import { sanitizeDatasetEntry } from './personalDataset';
 
 const DB_NAME = 'kestrel_interview_vault_v1';
 const DB_VERSION = 1;
@@ -24,7 +26,12 @@ const KEYS = {
   SESSIONS: 'saved_sessions',
   CHAT: 'coach_chat_history',
   SETTINGS: 'overlay_settings',
+  DATASET: 'personal_dataset_entries',
 } as const;
+
+function scopedKey(uid: string | null | undefined, key: string): string {
+  return uid ? `uid:${uid}:${key}` : key;
+}
 
 export const DEFAULT_OVERLAY_SETTINGS: OverlaySettings = {
   stealthOverlayActive: false,
@@ -183,56 +190,110 @@ async function kvSet<T>(key: string, value: T): Promise<void> {
   }
 }
 
-export async function loadResumeProfile(): Promise<ResumeProfile | null> {
-  const saved = await kvGet<ResumeProfile>(KEYS.RESUME);
+async function kvDelete(key: string): Promise<void> {
+  try {
+    const db = await openDatabase();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_KV, 'readwrite');
+      const store = tx.objectStore(STORE_KV);
+      const req = store.delete(key);
+      req.onsuccess = () => resolve();
+      req.onerror = () => reject(req.error);
+    });
+  } catch {
+    try {
+      localStorage.removeItem(`${DB_NAME}:${key}`);
+    } catch {
+      // Ignore storage errors
+    }
+  }
+}
+
+export async function loadResumeProfile(uid?: string | null): Promise<ResumeProfile | null> {
+  const saved = await kvGet<ResumeProfile>(scopedKey(uid, KEYS.RESUME));
   return saved ? sanitizeResumeProfile(saved) : null;
 }
 
-export async function saveResumeProfile(profile: ResumeProfile | null): Promise<void> {
-  await kvSet(KEYS.RESUME, profile ? sanitizeResumeProfile(profile) : null);
+export async function saveResumeProfile(
+  profile: ResumeProfile | null,
+  uid?: string | null
+): Promise<void> {
+  await kvSet(scopedKey(uid, KEYS.RESUME), profile ? sanitizeResumeProfile(profile) : null);
 }
 
-export async function loadConsultingBrief(): Promise<ConsultingBrief | null> {
-  const saved = await kvGet<ConsultingBrief>(KEYS.CONSULTING_BRIEF);
+export async function loadConsultingBrief(uid?: string | null): Promise<ConsultingBrief | null> {
+  const saved = await kvGet<ConsultingBrief>(scopedKey(uid, KEYS.CONSULTING_BRIEF));
   return saved ? sanitizeConsultingBrief(saved) : null;
 }
 
-export async function saveConsultingBrief(brief: ConsultingBrief | null): Promise<void> {
-  await kvSet(KEYS.CONSULTING_BRIEF, brief ? sanitizeConsultingBrief(brief) : null);
+export async function saveConsultingBrief(
+  brief: ConsultingBrief | null,
+  uid?: string | null
+): Promise<void> {
+  await kvSet(
+    scopedKey(uid, KEYS.CONSULTING_BRIEF),
+    brief ? sanitizeConsultingBrief(brief) : null
+  );
 }
 
-export async function loadJobDescription(): Promise<JobDescriptionProfile | null> {
-  const saved = await kvGet<JobDescriptionProfile>(KEYS.JOB_DESCRIPTION);
+export async function loadJobDescription(
+  uid?: string | null
+): Promise<JobDescriptionProfile | null> {
+  const saved = await kvGet<JobDescriptionProfile>(scopedKey(uid, KEYS.JOB_DESCRIPTION));
   return saved ? sanitizeJobDescriptionProfile(saved) : null;
 }
 
-export async function saveJobDescription(jd: JobDescriptionProfile | null): Promise<void> {
-  await kvSet(KEYS.JOB_DESCRIPTION, jd ? sanitizeJobDescriptionProfile(jd) : null);
+export async function saveJobDescription(
+  jd: JobDescriptionProfile | null,
+  uid?: string | null
+): Promise<void> {
+  await kvSet(
+    scopedKey(uid, KEYS.JOB_DESCRIPTION),
+    jd ? sanitizeJobDescriptionProfile(jd) : null
+  );
 }
 
-export async function loadSavedSessions(): Promise<SavedSession[]> {
-  const existing = await kvGet<SavedSession[]>(KEYS.SESSIONS);
+export async function loadSavedSessions(uid?: string | null): Promise<SavedSession[]> {
+  const existing = await kvGet<SavedSession[]>(scopedKey(uid, KEYS.SESSIONS));
   if (existing === null) {
-    await kvSet(KEYS.SESSIONS, SEED_SESSIONS);
-    return SEED_SESSIONS;
+    return uid ? [] : SEED_SESSIONS;
   }
   return existing;
 }
 
-export async function saveSessions(sessions: SavedSession[]): Promise<void> {
-  await kvSet(KEYS.SESSIONS, sessions);
+export async function saveSessions(
+  sessions: SavedSession[],
+  uid?: string | null
+): Promise<void> {
+  await kvSet(scopedKey(uid, KEYS.SESSIONS), sessions);
 }
 
-export async function loadChatHistory(): Promise<ChatMessage[]> {
-  return (await kvGet<ChatMessage[]>(KEYS.CHAT)) ?? [];
+export async function loadChatHistory(uid?: string | null): Promise<ChatMessage[]> {
+  return (await kvGet<ChatMessage[]>(scopedKey(uid, KEYS.CHAT))) ?? [];
 }
 
-export async function saveChatHistory(messages: ChatMessage[]): Promise<void> {
-  await kvSet(KEYS.CHAT, messages);
+export async function saveChatHistory(
+  messages: ChatMessage[],
+  uid?: string | null
+): Promise<void> {
+  await kvSet(scopedKey(uid, KEYS.CHAT), messages);
 }
 
-export async function loadOverlaySettings(): Promise<OverlaySettings> {
-  const saved = await kvGet<OverlaySettings>(KEYS.SETTINGS);
+export async function loadDatasetEntries(uid?: string | null): Promise<PersonalDatasetEntry[]> {
+  const saved = await kvGet<PersonalDatasetEntry[]>(scopedKey(uid, KEYS.DATASET));
+  if (!Array.isArray(saved)) return [];
+  return saved.map((e) => sanitizeDatasetEntry(e as unknown as Record<string, unknown>));
+}
+
+export async function saveDatasetEntries(
+  entries: PersonalDatasetEntry[],
+  uid?: string | null
+): Promise<void> {
+  await kvSet(scopedKey(uid, KEYS.DATASET), entries);
+}
+
+export async function loadOverlaySettings(uid?: string | null): Promise<OverlaySettings> {
+  const saved = await kvGet<OverlaySettings>(scopedKey(uid, KEYS.SETTINGS));
   const merged = saved ? { ...DEFAULT_OVERLAY_SETTINGS, ...saved } : DEFAULT_OVERLAY_SETTINGS;
   return {
     ...merged,
@@ -241,6 +302,64 @@ export async function loadOverlaySettings(): Promise<OverlaySettings> {
   };
 }
 
-export async function saveOverlaySettings(settings: OverlaySettings): Promise<void> {
-  await kvSet(KEYS.SETTINGS, settings);
+export async function saveOverlaySettings(
+  settings: OverlaySettings,
+  uid?: string | null
+): Promise<void> {
+  await kvSet(scopedKey(uid, KEYS.SETTINGS), settings);
+}
+
+export interface LegacyLocalSnapshot {
+  resume: ResumeProfile | null;
+  jobDescription: JobDescriptionProfile | null;
+  consultingBrief: ConsultingBrief | null;
+  sessions: SavedSession[];
+  chatMessages: ChatMessage[];
+  datasetEntries: PersonalDatasetEntry[];
+}
+
+export async function inspectLegacyAnonymousVault(): Promise<LegacyLocalSnapshot | null> {
+  const [resume, jobDescription, consultingBrief, sessions, chatMessages, datasetEntries] =
+    await Promise.all([
+      loadResumeProfile(null),
+      loadJobDescription(null),
+      loadConsultingBrief(null),
+      kvGet<SavedSession[]>(KEYS.SESSIONS),
+      loadChatHistory(null),
+      loadDatasetEntries(null),
+    ]);
+
+  const nonSeedSessions = Array.isArray(sessions)
+    ? sessions.filter((s) => s.id !== 'seed-session-1')
+    : [];
+
+  const hasContent =
+    Boolean(resume) ||
+    Boolean(jobDescription) ||
+    Boolean(consultingBrief) ||
+    nonSeedSessions.length > 0 ||
+    chatMessages.length > 0 ||
+    datasetEntries.length > 0;
+
+  if (!hasContent) return null;
+
+  return {
+    resume,
+    jobDescription,
+    consultingBrief,
+    sessions: nonSeedSessions,
+    chatMessages,
+    datasetEntries,
+  };
+}
+
+export async function clearLegacyAnonymousVault(): Promise<void> {
+  await Promise.all([
+    kvDelete(KEYS.RESUME),
+    kvDelete(KEYS.JOB_DESCRIPTION),
+    kvDelete(KEYS.CONSULTING_BRIEF),
+    kvDelete(KEYS.SESSIONS),
+    kvDelete(KEYS.CHAT),
+    kvDelete(KEYS.DATASET),
+  ]);
 }

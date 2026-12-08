@@ -130,3 +130,22 @@ test('mergeProfileWithImportedLinks preserves existing resume text and replaces 
   assert.doesNotMatch(mergedTwice.rawText, /GitHub repos: townscribe/);
   assert.match(mergedTwice.rawText, /Uploaded Resume Text/);
 });
+
+test('mergeProfileWithImportedLinks retains more than 12 imported repositories up to 36', () => {
+  const manyProjects = Array.from({ length: 20 }, (_, i) => ({
+    name: `repo-${i + 1}`,
+    impact: `Public project ${i + 1}`,
+    techStack: ['TypeScript'],
+  }));
+  const merged = mergeProfileWithImportedLinks(
+    null,
+    {
+      fullName: 'Builder',
+      projects: manyProjects,
+      coreSkills: ['TypeScript'],
+      highlightsText: '20 repos',
+    },
+    { githubUrl: 'https://github.com/builder' }
+  );
+  assert.equal(merged.projects.length, 20);
+});

@@ -1,11 +1,14 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   AudioLines,
   BookmarkCheck,
   Database,
   FileAudio,
   FileUser,
+  FolderKanban,
   Headphones,
+  LogOut,
   MessageSquare,
   Mic,
   MicOff,
@@ -21,25 +24,55 @@ import type {
   InterviewMode,
   JobDescriptionProfile,
   OverlaySettings,
+  PersonalDatasetEntry,
   ResumeProfile,
+  RubricAuditResult,
   SavedSession,
   TranscriptEntry,
 } from './types';
 import {
+  auth,
+  getAuthHeaders,
+  signInWithGooglePopup,
+  signOutUser,
+} from './firebase';
+import {
+  clearLegacyAnonymousVault,
   DEFAULT_OVERLAY_SETTINGS,
+  inspectLegacyAnonymousVault,
   loadChatHistory,
   loadConsultingBrief,
+  loadDatasetEntries,
   loadJobDescription,
   loadOverlaySettings,
   loadResumeProfile,
   loadSavedSessions,
   saveChatHistory,
   saveConsultingBrief,
+  saveDatasetEntries,
   saveJobDescription,
   saveOverlaySettings,
   saveResumeProfile,
   saveSessions,
+  type LegacyLocalSnapshot,
 } from './utils/localDb';
+import {
+  clearCloudChatMessages,
+  deleteCloudDatasetEntry,
+  deleteCloudSession,
+  ensureUserAccountDoc,
+  loadCloudChatMessages,
+  loadCloudContextDocs,
+  loadCloudDatasetEntries,
+  loadCloudSessions,
+  markUserLocalVaultMigrated,
+  saveCloudChatMessage,
+  saveCloudContextDoc,
+  saveCloudDatasetBatch,
+  saveCloudDatasetEntry,
+  saveCloudSession,
+} from './utils/firestoreVault';
+import { retrieveTopDatasetEntries } from './utils/hybridRetrieval';
 import {
   detectCompletedQuestion,
   normalizeCoachingAnswer,
@@ -51,23 +84,34 @@ import { computeResumeJobOverlap } from './utils/jobDescription';
 import { DEFAULT_TOGGLE_SHORTCUT, matchesShortcut } from './utils/shortcutMatcher';
 import { useLiveTranscription } from './hooks/useAudioPipeline';
 import { useOnlineStatus } from './hooks/usePWAInstall';
+import { AuthGateScreen } from './components/AuthGateScreen';
 import { StealthOverlayHud } from './components/StealthOverlayHud';
+import { PersonalDatasetPanel } from './components/PersonalDatasetPanel';
 import { ResumePanel } from './components/ResumePanel';
 import { CoachingChatPanel } from './components/CoachingChatPanel';
 import { OfflineVaultPanel } from './components/OfflineVaultPanel';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
 
-type ActiveTab = 'overlay' | 'chat' | 'resume' | 'vault';
+type ActiveTab = 'overlay' | 'dataset' | 'chat' | 'resume' | 'vault';
 
 export default function App() {
   const isOnline = useOnlineStatus();
+
+  // Authentication & Private User Vault state
+  const [authReady, setAuthReady] = useState(false);
+  const [authUser, setAuthUser] = useState<User | null>(null);
+  const [isSigningIn, setIsSigningIn] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [legacySnapshot, setLegacySnapshot] = useState<LegacyLocalSnapshot | null>(null);
+  const [isMigratingLegacy, setIsMigratingLegacy] = useState(false);
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('overlay');
   const [mode, setMode] = useState<InterviewMode>('auto');
   const [resume, setResume] = useState<ResumeProfile | null>(null);
   const [jobDescription, setJobDescription] = useState<JobDescriptionProfile | null>(null);
   const [consultingBrief, setConsultingBrief] = useState<ConsultingBrief | null>(null);
+  const [datasetEntries, setDatasetEntries] = useState<PersonalDatasetEntry[]>([]);
   const [sessions, setSessions] = useState<SavedSession[]>([]);
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const [overlaySettings, setOverlaySettings] = useState<OverlaySettings>(
@@ -111,6 +155,14 @@ export default function App() {
   activeQuestionRef.current = activeQuestion;
   const transcriptRef = useRef<TranscriptEntry[]>([]);
   transcriptRef.current = transcript;
+  const authUserRef = useRef<User | null>(null);
+  authUserRef.current = authUser;
+  const datasetEntriesRef = useRef<PersonalDatasetEntry[]>([]);
+  datasetEntriesRef.current = datasetEntries;
+  const chatMessagesRef = useRef<ChatMessage[]>([]);
+  chatMessagesRef.current = chatMessages;
+  const resumeRef = useRef<ResumeProfile | null>(null);
+  resumeRef.current = resume;
 
   useEffect(() => {
     const container = transcriptContainerRef.current;
@@ -124,32 +176,34 @@ export default function App() {
     });
   }, [transcript.length, interimText]);
 
-  // Hydrate local IndexedDB on boot
+  // Monitor Firebase Auth session and clear memory cleanly on sign-out
   useEffect(() => {
-    void (async () => {
-      const [
-        loadedResume,
-        loadedJobDescription,
-        loadedBrief,
-        loadedSessions,
-        loadedChat,
-        loadedSettings,
-      ] = await Promise.all([
-        loadResumeProfile(),
-        loadJobDescription(),
-        loadConsultingBrief(),
-        loadSavedSessions(),
-        loadChatHistory(),
-        loadOverlaySettings(),
-      ]);
-      setResume(loadedResume);
-      setJobDescription(loadedJobDescription);
-      setConsultingBrief(loadedBrief);
-      setSessions(loadedSessions);
-      setChatMessages(loadedChat);
-      setOverlaySettings(loadedSettings);
-    })();
+    const unsubscribe = onAuthStateChanged(auth, (user) => {
+      setAuthUser(user);
+      setAuthReady(true);
+      if (!user) {
+        streamAbortRef.current?.abort();
+        setResume(null);
+        setJobDescription(null);
+        setConsultingBrief(null);
+        setDatasetEntries([]);
+        setSessions([]);
+        setChatMessages([]);
+        setOverlaySettings(DEFAULT_OVERLAY_SETTINGS);
+        setCurrentAnswer(null);
+        setAnswerHistory([]);
+        setTranscript([]);
+        setActiveQuestion(null);
+        setLegacySnapshot(null);
+        setStatusNotice(null);
+        setErrorNotice(null);
+      }
+    });
+    return () => unsubscribe();
+  }, []);
 
+  // Fetch provider readiness once on boot
+  useEffect(() => {
     void (async () => {
       try {
         const res = await fetch('/api/health');
@@ -170,10 +224,132 @@ export default function App() {
     })();
   }, []);
 
+  // Hydrate UID-scoped IndexedDB immediately, then sync private Firestore vault
+  useEffect(() => {
+    const user = authUser;
+    if (!user) return;
+    let cancelled = false;
+    const uid = user.uid;
+
+    void (async () => {
+      try {
+        const [
+          localResume,
+          localJobDesc,
+          localBrief,
+          localDataset,
+          localSessions,
+          localChat,
+          localSettings,
+        ] = await Promise.all([
+          loadResumeProfile(uid),
+          loadJobDescription(uid),
+          loadConsultingBrief(uid),
+          loadDatasetEntries(uid),
+          loadSavedSessions(uid),
+          loadChatHistory(uid),
+          loadOverlaySettings(uid),
+        ]);
+        if (cancelled) return;
+        setResume(localResume);
+        setJobDescription(localJobDesc);
+        setConsultingBrief(localBrief);
+        setDatasetEntries(localDataset);
+        setSessions(localSessions);
+        setChatMessages(localChat);
+        setOverlaySettings(localSettings);
+
+        if (!navigator.onLine) return;
+
+        const accountStatus = await ensureUserAccountDoc(user);
+        if (cancelled) return;
+
+        const [cloudCtx, cloudDataset, cloudSessions, cloudChat] = await Promise.all([
+          loadCloudContextDocs(uid),
+          loadCloudDatasetEntries(uid),
+          loadCloudSessions(uid),
+          loadCloudChatMessages(uid),
+        ]);
+        if (cancelled) return;
+
+        if (cloudCtx.resume) {
+          setResume(cloudCtx.resume);
+          void saveResumeProfile(cloudCtx.resume, uid);
+        }
+        if (cloudCtx.jobDescription) {
+          setJobDescription(cloudCtx.jobDescription);
+          void saveJobDescription(cloudCtx.jobDescription, uid);
+        }
+        if (cloudCtx.consultingBrief) {
+          setConsultingBrief(cloudCtx.consultingBrief);
+          void saveConsultingBrief(cloudCtx.consultingBrief, uid);
+        }
+        if (cloudCtx.overlaySettings) {
+          const mergedSettings = { ...DEFAULT_OVERLAY_SETTINGS, ...cloudCtx.overlaySettings };
+          setOverlaySettings(mergedSettings);
+          void saveOverlaySettings(mergedSettings, uid);
+        }
+
+        if (cloudDataset.length > 0 || localDataset.length === 0) {
+          setDatasetEntries(cloudDataset);
+          void saveDatasetEntries(cloudDataset, uid);
+        }
+        if (cloudSessions.length > 0 || localSessions.length === 0) {
+          setSessions(cloudSessions);
+          void saveSessions(cloudSessions, uid);
+        }
+        if (cloudChat.length > 0 || localChat.length === 0) {
+          setChatMessages(cloudChat);
+          void saveChatHistory(cloudChat, uid);
+        }
+
+        if (!accountStatus.migratedLocalVault) {
+          const legacy = await inspectLegacyAnonymousVault();
+          if (!cancelled && legacy) {
+            setLegacySnapshot(legacy);
+          }
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setErrorNotice(
+            err instanceof Error
+              ? err.message
+              : 'Unable to sync your private cloud vault right now.'
+          );
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [authUser]);
+
+  const handleSignIn = useCallback(async () => {
+    setIsSigningIn(true);
+    setAuthError(null);
+    try {
+      await signInWithGooglePopup();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Google Sign-In failed.';
+      if (!msg.includes('popup-closed-by-user')) {
+        setAuthError(msg);
+      }
+    } finally {
+      setIsSigningIn(false);
+    }
+  }, []);
+
   const updateOverlaySettings = useCallback((patch: Partial<OverlaySettings>) => {
+    const uid = authUserRef.current?.uid;
     setOverlaySettings((prev) => {
       const next = { ...prev, ...patch };
-      void saveOverlaySettings(next);
+      if (uid) {
+        void saveOverlaySettings(next, uid);
+        if (navigator.onLine) {
+          void saveCloudContextDoc(uid, 'overlaySettings', next).catch(() => {});
+        }
+      }
       return next;
     });
   }, []);
@@ -194,30 +370,272 @@ export default function App() {
   );
 
   const handleSaveResume = useCallback((next: ResumeProfile | null) => {
+    const uid = authUserRef.current?.uid;
     setResume(next);
-    void saveResumeProfile(next);
+    if (!uid) return;
+    void saveResumeProfile(next, uid);
+    if (navigator.onLine) {
+      void saveCloudContextDoc(uid, 'resume', next).catch((err) => {
+        setErrorNotice(err instanceof Error ? err.message : 'Failed to sync resume to cloud.');
+      });
+    }
   }, []);
 
   const handleSaveJobDescription = useCallback((next: JobDescriptionProfile | null) => {
+    const uid = authUserRef.current?.uid;
     setJobDescription(next);
-    void saveJobDescription(next);
     if (next?.companyName) {
       setSessionCompany((prev) => (prev.trim() ? prev : next.companyName));
+    }
+    if (!uid) return;
+    void saveJobDescription(next, uid);
+    if (navigator.onLine) {
+      void saveCloudContextDoc(uid, 'jobDescription', next).catch((err) => {
+        setErrorNotice(
+          err instanceof Error ? err.message : 'Failed to sync target job description.'
+        );
+      });
     }
   }, []);
 
   const handleSaveConsultingBrief = useCallback((next: ConsultingBrief | null) => {
+    const uid = authUserRef.current?.uid;
     setConsultingBrief(next);
-    void saveConsultingBrief(next);
+    if (!uid) return;
+    void saveConsultingBrief(next, uid);
+    if (navigator.onLine) {
+      void saveCloudContextDoc(uid, 'consultingBrief', next).catch((err) => {
+        setErrorNotice(err instanceof Error ? err.message : 'Failed to sync consulting brief.');
+      });
+    }
+  }, []);
+
+  const handleSaveDatasetEntry = useCallback(async (entry: PersonalDatasetEntry) => {
+    const uid = authUserRef.current?.uid;
+    const prev = datasetEntriesRef.current;
+    const idx = prev.findIndex((item) => item.id === entry.id);
+    const nextEntries =
+      idx >= 0 ? prev.map((item) => (item.id === entry.id ? entry : item)) : [entry, ...prev];
+    datasetEntriesRef.current = nextEntries;
+    setDatasetEntries(nextEntries);
+    if (!uid) return;
+    await saveDatasetEntries(nextEntries, uid);
+    if (navigator.onLine) {
+      try {
+        await saveCloudDatasetEntry(uid, entry);
+      } catch (err) {
+        setErrorNotice(err instanceof Error ? err.message : 'Failed to save dataset entry.');
+      }
+    }
+  }, []);
+
+  const handleSaveDatasetBatch = useCallback(async (batchEntries: PersonalDatasetEntry[]) => {
+    const uid = authUserRef.current?.uid;
+    if (batchEntries.length === 0) return;
+    const map = new Map<string, PersonalDatasetEntry>();
+    for (const existing of datasetEntriesRef.current) map.set(existing.id, existing);
+    for (const item of batchEntries) map.set(item.id, item);
+    const nextEntries = Array.from(map.values()).sort((a, b) => b.updatedAt - a.updatedAt);
+    datasetEntriesRef.current = nextEntries;
+    setDatasetEntries(nextEntries);
+    if (!uid) return;
+    await saveDatasetEntries(nextEntries, uid);
+    if (navigator.onLine) {
+      try {
+        await saveCloudDatasetBatch(uid, batchEntries);
+      } catch (err) {
+        setErrorNotice(err instanceof Error ? err.message : 'Failed to sync dataset batch.');
+      }
+    }
+  }, []);
+
+  const handleDeleteDatasetEntry = useCallback(async (entryId: string) => {
+    const uid = authUserRef.current?.uid;
+    const nextEntries = datasetEntriesRef.current.filter((item) => item.id !== entryId);
+    datasetEntriesRef.current = nextEntries;
+    setDatasetEntries(nextEntries);
+    if (!uid) return;
+    await saveDatasetEntries(nextEntries, uid);
+    if (navigator.onLine) {
+      try {
+        await deleteCloudDatasetEntry(uid, entryId);
+      } catch (err) {
+        setErrorNotice(err instanceof Error ? err.message : 'Failed to delete dataset entry.');
+      }
+    }
   }, []);
 
   const handleUpdateChat = useCallback((next: ChatMessage[]) => {
+    const uid = authUserRef.current?.uid;
+    const prev = chatMessagesRef.current;
     setChatMessages(next);
-    void saveChatHistory(next);
+    if (!uid) return;
+    void saveChatHistory(next, uid);
+    if (!navigator.onLine) return;
+
+    if (next.length === 0 && prev.length > 0) {
+      void clearCloudChatMessages(
+        uid,
+        prev.map((m) => m.id)
+      ).catch(() => {});
+      return;
+    }
+
+    const prevIds = new Set(prev.map((m) => m.id));
+    const added = next.filter((m) => !prevIds.has(m.id));
+    for (const msg of added) {
+      void saveCloudChatMessage(uid, msg).catch(() => {});
+    }
   }, []);
 
+  const handleImportLegacyVault = useCallback(async () => {
+    const uid = authUserRef.current?.uid;
+    if (!uid || !legacySnapshot) return;
+    setIsMigratingLegacy(true);
+    try {
+      if (legacySnapshot.resume && !resumeRef.current) {
+        handleSaveResume(legacySnapshot.resume);
+      }
+      if (legacySnapshot.jobDescription && !jobDescription) {
+        handleSaveJobDescription(legacySnapshot.jobDescription);
+      }
+      if (legacySnapshot.consultingBrief && !consultingBrief) {
+        handleSaveConsultingBrief(legacySnapshot.consultingBrief);
+      }
+      if (legacySnapshot.datasetEntries.length > 0) {
+        await handleSaveDatasetBatch(legacySnapshot.datasetEntries);
+      }
+      if (legacySnapshot.sessions.length > 0) {
+        const mergedSessions = [...legacySnapshot.sessions, ...sessions].filter(
+          (item, index, arr) => arr.findIndex((s) => s.id === item.id) === index
+        );
+        setSessions(mergedSessions);
+        void saveSessions(mergedSessions, uid);
+        if (navigator.onLine) {
+          await Promise.all(legacySnapshot.sessions.map((s) => saveCloudSession(uid, s)));
+        }
+      }
+      if (legacySnapshot.chatMessages.length > 0 && chatMessagesRef.current.length === 0) {
+        handleUpdateChat(legacySnapshot.chatMessages);
+      }
+
+      if (navigator.onLine) {
+        await markUserLocalVaultMigrated(uid);
+      }
+      await clearLegacyAnonymousVault();
+      setLegacySnapshot(null);
+      setStatusNotice('Previous browser data imported securely into your private account.');
+    } catch (err) {
+      setErrorNotice(
+        err instanceof Error ? err.message : 'Unable to import previous local vault data.'
+      );
+    } finally {
+      setIsMigratingLegacy(false);
+    }
+  }, [
+    consultingBrief,
+    handleSaveConsultingBrief,
+    handleSaveDatasetBatch,
+    handleSaveJobDescription,
+    handleSaveResume,
+    handleUpdateChat,
+    jobDescription,
+    legacySnapshot,
+    sessions,
+  ]);
+
+  const handleDismissLegacyVault = useCallback(async () => {
+    const uid = authUserRef.current?.uid;
+    setLegacySnapshot(null);
+    if (uid && navigator.onLine) {
+      void markUserLocalVaultMigrated(uid).catch(() => {});
+    }
+  }, []);
+
+  const patchAnswerRubricAudit = useCallback((answerId: string, audit: RubricAuditResult) => {
+    setCurrentAnswer((prev) => (prev && prev.id === answerId ? { ...prev, rubricAudit: audit } : prev));
+    setAnswerHistory((prev) =>
+      prev.map((item) => (item.id === answerId ? { ...item, rubricAudit: audit } : item))
+    );
+  }, []);
+
+  const dispatchRubricAudit = useCallback(
+    async (completedAnswer: CoachingAnswer) => {
+      if (!navigator.onLine || completedAnswer.source !== 'live') return;
+      const pendingAudit: RubricAuditResult = {
+        status: 'pending',
+        modelUsed: 'gemini-decision-1',
+        auditedAt: Date.now(),
+        groundingAdherence: 0,
+        groundingPassed: true,
+        questionDirectness: 0,
+        rigorDepth: 0,
+        teleprompterFit: 0,
+        datasetUtilizationRate: 0,
+        overallScore: 0,
+        auditNotes: [],
+        needsReground: false,
+      };
+      patchAnswerRubricAudit(completedAnswer.id, pendingAudit);
+
+      const currentDataset = datasetEntriesRef.current;
+      const matched =
+        currentDataset.length > 0
+          ? retrieveTopDatasetEntries({
+              query: completedAnswer.question,
+              categoryHint: completedAnswer.category,
+              entries: currentDataset,
+              topK: 4,
+              minScore: 0.28,
+            }).map((m) => m.entry)
+          : [];
+
+      try {
+        const headers = await getAuthHeaders({ 'Content-Type': 'application/json' });
+        const res = await fetch('/api/interview/audit', {
+          method: 'POST',
+          headers,
+          signal: AbortSignal.timeout(12000),
+          body: JSON.stringify({
+            question: completedAnswer.question,
+            category: completedAnswer.category,
+            spokenAnswer: completedAnswer.spokenAnswer,
+            resumeSummary: resumeRef.current?.summary || '',
+            matchedEntries: matched,
+            citations: completedAnswer.citations || [],
+          }),
+        });
+        if (!res.ok) {
+          throw new Error(`Audit failed (${res.status})`);
+        }
+        const data = (await res.json()) as { audit?: RubricAuditResult };
+        if (data.audit && data.audit.status === 'complete') {
+          patchAnswerRubricAudit(completedAnswer.id, data.audit);
+        } else {
+          patchAnswerRubricAudit(completedAnswer.id, {
+            ...pendingAudit,
+            status: 'unavailable',
+            auditedAt: Date.now(),
+          });
+        }
+      } catch {
+        // Decisions API contract: never fabricate fallback scores on API errors
+        patchAnswerRubricAudit(completedAnswer.id, {
+          ...pendingAudit,
+          status: 'unavailable',
+          auditedAt: Date.now(),
+        });
+      }
+    },
+    [patchAnswerRubricAudit]
+  );
+
   const requestAnswerForQuestion = useCallback(
-    async (questionText: string, overrideDeepThinking?: boolean) => {
+    async (
+      questionText: string,
+      overrideDeepThinking?: boolean,
+      strictReground?: boolean
+    ) => {
       const cleanQ = questionText.trim();
       if (!cleanQ) return;
 
@@ -232,10 +650,17 @@ export default function App() {
       }
 
       const useDeep = overrideDeepThinking ?? overlaySettings.deepThinkingDefault;
+      const currentDataset = datasetEntriesRef.current;
 
-      // Offline fallback works seamlessly without internet
+      // Offline fallback works seamlessly without internet (dataset-first + saved sessions)
       if (!isOnline) {
-        const offlineAns = buildOfflineCoachingAnswer(cleanQ, sessions, resume, jobDescription);
+        const offlineAns = buildOfflineCoachingAnswer(
+          cleanQ,
+          sessions,
+          resume,
+          jobDescription,
+          currentDataset
+        );
         setCurrentAnswer(offlineAns);
         setAnswerHistory((prev) => [offlineAns, ...prev]);
         setIsGenerating(false);
@@ -258,9 +683,10 @@ export default function App() {
       let doneReceived = false;
 
       try {
+        const authHeaders = await getAuthHeaders({ 'Content-Type': 'application/json' });
         const res = await fetch('/api/interview/answer-stream', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: authHeaders,
           signal: controller.signal,
           body: JSON.stringify({
             question: cleanQ,
@@ -269,6 +695,8 @@ export default function App() {
             jobDescription,
             engagementType,
             consultingBrief,
+            datasetEntries: currentDataset,
+            strictReground: Boolean(strictReground),
             deepThinking: useDeep,
             conversationContext: transcriptRef.current.slice(-6).map((t) => t.text),
           }),
@@ -336,6 +764,7 @@ export default function App() {
                     question: cleanQ,
                     category: payload.category,
                     spokenAnswer: spokenSoFar,
+                    citations: payload.citations,
                   },
                   cleanQ,
                   String(
@@ -358,7 +787,10 @@ export default function App() {
             } else if (eventName === 'done') {
               const totalMs = Math.round(performance.now() - startedAt);
               const normalized = normalizeCoachingAnswer(
-                (payload.answer as Record<string, unknown>) || { spokenAnswer: streamedText },
+                (payload.answer as Record<string, unknown>) || {
+                  spokenAnswer: streamedText,
+                  citations: payload.citations,
+                },
                 cleanQ,
                 String(
                   payload.modelUsed || (useDeep ? 'gemini-4-hydrogen' : 'gemini-3.1-flash-lite')
@@ -381,6 +813,7 @@ export default function App() {
                 setAnswerHistory((prev) => [withTiming, ...prev]);
               }
               doneReceived = true;
+              void dispatchRubricAudit(withTiming);
             } else if (eventName === 'error') {
               throw new Error(String(payload.error || 'Live stream interrupted.'));
             }
@@ -403,6 +836,7 @@ export default function App() {
           };
           setCurrentAnswer(withTiming);
           setAnswerHistory((prev) => [withTiming, ...prev]);
+          void dispatchRubricAudit(withTiming);
         }
       } catch (err) {
         clearTimeout(timeoutId);
@@ -429,12 +863,14 @@ export default function App() {
           };
           setCurrentAnswer(withTiming);
           setAnswerHistory((prev) => [withTiming, ...prev]);
+          void dispatchRubricAudit(withTiming);
         } else if (!promotedAnswerId) {
           // Automatic non-streaming fallback if SSE transport stalled/failed before first token
           try {
+            const directHeaders = await getAuthHeaders({ 'Content-Type': 'application/json' });
             const directRes = await fetch('/api/interview/answer', {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
+              headers: directHeaders,
               signal: AbortSignal.timeout(useDeep ? 30000 : 22000),
               body: JSON.stringify({
                 question: cleanQ,
@@ -443,6 +879,8 @@ export default function App() {
                 jobDescription,
                 engagementType,
                 consultingBrief,
+                datasetEntries: currentDataset,
+                strictReground: Boolean(strictReground),
                 deepThinking: useDeep,
                 conversationContext: transcriptRef.current.slice(-6).map((t) => t.text),
               }),
@@ -451,6 +889,7 @@ export default function App() {
             if (directRes.ok) {
               const directData = (await directRes.json()) as {
                 answer?: Record<string, unknown>;
+                citations?: unknown;
                 modelUsed?: string;
                 deepThinking?: boolean;
               };
@@ -458,7 +897,10 @@ export default function App() {
               if (directData.answer) {
                 const totalMs = Math.round(performance.now() - startedAt);
                 const recovered = normalizeCoachingAnswer(
-                  directData.answer,
+                  {
+                    ...directData.answer,
+                    ...(directData.citations ? { citations: directData.citations } : {}),
+                  },
                   cleanQ,
                   String(
                     directData.modelUsed ||
@@ -474,6 +916,7 @@ export default function App() {
                 };
                 setCurrentAnswer(withTiming);
                 setAnswerHistory((prev) => [withTiming, ...prev]);
+                void dispatchRubricAudit(withTiming);
                 return;
               }
             }
@@ -489,7 +932,13 @@ export default function App() {
               ? err.message
               : 'Live API unreachable.';
           setErrorNotice(`${msg} Showing local offline synthesis.`);
-          const fallbackAns = buildOfflineCoachingAnswer(cleanQ, sessions, resume, jobDescription);
+          const fallbackAns = buildOfflineCoachingAnswer(
+            cleanQ,
+            sessions,
+            resume,
+            jobDescription,
+            currentDataset
+          );
           setCurrentAnswer(fallbackAns);
           setAnswerHistory((prev) => [fallbackAns, ...prev]);
         }
@@ -503,6 +952,7 @@ export default function App() {
     },
     [
       consultingBrief,
+      dispatchRubricAudit,
       engagementType,
       isOnline,
       jobDescription,
@@ -568,9 +1018,10 @@ export default function App() {
       if (isOnline && rollingWordCount >= 5 && !isDetectingQuestionRef.current) {
         isDetectingQuestionRef.current = true;
         try {
+          const detectHeaders = await getAuthHeaders({ 'Content-Type': 'application/json' });
           const res = await fetch('/api/interview/detect-question', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: detectHeaders,
             signal: AbortSignal.timeout(5500),
             body: JSON.stringify({
               transcriptWindow: recentChunks.join(' '),
@@ -673,9 +1124,10 @@ export default function App() {
       }
       const base64 = btoa(binary);
 
+      const transcribeHeaders = await getAuthHeaders({ 'Content-Type': 'application/json' });
       const res = await fetch('/api/interview/transcribe', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: transcribeHeaders,
         body: JSON.stringify({
           audioBase64: base64,
           mimeType: file.type || 'audio/mp3',
@@ -723,6 +1175,7 @@ export default function App() {
       setErrorNotice('Capture at least one question or transcript line before saving.');
       return;
     }
+    const uid = authUserRef.current?.uid;
     const now = Date.now();
     const newSession: SavedSession = {
       id: `sess-${now}`,
@@ -737,14 +1190,27 @@ export default function App() {
     };
     const next = [newSession, ...sessions];
     setSessions(next);
-    void saveSessions(next);
-    setStatusNotice('Session saved securely to local Offline Vault.');
+    if (uid) {
+      void saveSessions(next, uid);
+      if (navigator.onLine) {
+        void saveCloudSession(uid, newSession).catch((err) => {
+          setErrorNotice(err instanceof Error ? err.message : 'Failed to sync session to cloud.');
+        });
+      }
+    }
+    setStatusNotice('Session saved securely to your Private Cloud & Offline Vault.');
   };
 
   const handleDeleteSession = (id: string) => {
+    const uid = authUserRef.current?.uid;
     const next = sessions.filter((s) => s.id !== id);
     setSessions(next);
-    void saveSessions(next);
+    if (uid) {
+      void saveSessions(next, uid);
+      if (navigator.onLine) {
+        void deleteCloudSession(uid, id).catch(() => {});
+      }
+    }
   };
 
   const handlePracticeFromVault = (question: string) => {
@@ -762,6 +1228,32 @@ export default function App() {
       void liveAudio.startListening('mic');
     }
   };
+
+  const handleSignOut = () => {
+    if (liveAudio.isListening) {
+      liveAudio.stopListening();
+    }
+    streamAbortRef.current?.abort();
+    void signOutUser();
+  };
+
+  if (!authReady) {
+    return (
+      <div className="min-h-screen bg-[#090C10] text-slate-300 flex items-center justify-center">
+        <span className="font-mono text-xs text-slate-400">Initializing private workspace...</span>
+      </div>
+    );
+  }
+
+  if (!authUser) {
+    return (
+      <AuthGateScreen
+        onSignIn={() => void handleSignIn()}
+        isSigningIn={isSigningIn}
+        error={authError}
+      />
+    );
+  }
 
   if (overlaySettings.panicHidden && overlaySettings.cloakWorkspaceOnHide !== false) {
     return (
@@ -808,7 +1300,7 @@ export default function App() {
             Kestrel
           </button>
 
-          {/* Zone 2: 4 concise single-line text nav links */}
+          {/* Zone 2: 5 concise single-line text nav links */}
           <nav
             aria-label="Primary Workspace Navigation"
             className="hidden md:flex items-center gap-6 text-sm font-medium"
@@ -816,6 +1308,7 @@ export default function App() {
             {(
               [
                 { id: 'overlay', label: 'Live Overlay' },
+                { id: 'dataset', label: 'Personal Dataset' },
                 { id: 'chat', label: 'Coaching Chat' },
                 { id: 'resume', label: 'Resume Context' },
                 { id: 'vault', label: 'Offline Vault' },
@@ -867,16 +1360,24 @@ export default function App() {
       <main className="mx-auto max-w-7xl px-4 pt-5 sm:px-6">
         {/* Workspace Utility Strip (outside top bar per Top Bar Contract) */}
         <div className="mb-4 flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/70 pb-3">
-          <div className="flex min-w-0 items-center gap-2 text-xs text-slate-400">
+          <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-400">
             <span className="truncate font-medium text-slate-200">
               {resume ? `${resume.fullName} · ${resume.targetRole}` : 'No resume loaded'}
             </span>
+            <span aria-hidden="true">·</span>
+            <button
+              type="button"
+              onClick={() => setActiveTab('dataset')}
+              className="text-sky-400 hover:text-sky-300 tabular-nums whitespace-nowrap"
+            >
+              {datasetEntries.length} dataset {datasetEntries.length === 1 ? 'entry' : 'entries'}
+            </button>
             {engagementType === 'interview' && jobDescription && (
               <>
                 <span aria-hidden="true" className="hidden md:inline">
                   ·
                 </span>
-                <span className="hidden md:inline truncate max-w-[260px] text-sky-300">
+                <span className="hidden md:inline truncate max-w-[240px] text-sky-300">
                   Target: {jobDescription.jobTitle}
                   {jobDescription.companyName ? ` @ ${jobDescription.companyName}` : ''}
                 </span>
@@ -896,10 +1397,10 @@ export default function App() {
                       cloudCapabilities.hasOpenAi ? 'OpenAI' : null,
                     ].filter(Boolean);
                     return activeProviders.length > 0
-                      ? `${activeProviders.join(' → ')} + Vault Ready`
-                      : 'Local Vault Ready';
+                      ? `${activeProviders.join(' → ')} + Private Vault`
+                      : 'Private Vault Ready';
                   })()
-                : 'Live Cloud + Local Vault Ready'}
+                : 'Private Vault Ready'}
             </span>
             {liveAudio.isListening && (
               <>
@@ -939,8 +1440,66 @@ export default function App() {
               ))}
             </div>
             <PWAInstallButton toggleShortcut={overlaySettings.toggleShortcut || DEFAULT_TOGGLE_SHORTCUT} />
+            <div className="flex items-center gap-2 border-l border-slate-800 pl-2 text-xs">
+              <span
+                className="hidden lg:inline max-w-[160px] truncate text-slate-400"
+                title={authUser.email || authUser.displayName || ''}
+              >
+                {authUser.email || authUser.displayName || 'Private Account'}
+              </span>
+              <button
+                type="button"
+                onClick={handleSignOut}
+                className="inline-flex min-h-[32px] items-center gap-1 rounded-lg border border-slate-800 bg-[#11161E] px-2.5 py-1 text-xs font-medium text-slate-300 transition-colors hover:border-slate-700 hover:text-white whitespace-nowrap"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+                <span>Sign Out</span>
+              </button>
+            </div>
           </div>
         </div>
+
+        {legacySnapshot && (
+          <div
+            role="region"
+            aria-label="Import local vault data"
+            className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-sky-500/30 bg-sky-950/20 px-4 py-2.5 text-xs text-sky-100"
+          >
+            <span>
+              Previous local browser data detected on this device (
+              {[
+                legacySnapshot.resume ? 'resume' : null,
+                legacySnapshot.jobDescription ? 'job description' : null,
+                legacySnapshot.datasetEntries.length > 0
+                  ? `${legacySnapshot.datasetEntries.length} dataset entries`
+                  : null,
+                legacySnapshot.sessions.length > 0
+                  ? `${legacySnapshot.sessions.length} saved sessions`
+                  : null,
+              ]
+                .filter(Boolean)
+                .join(', ')}
+              ). Import into your private account?
+            </span>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={isMigratingLegacy}
+                onClick={() => void handleImportLegacyVault()}
+                className="min-h-[32px] rounded-md bg-sky-500 px-3 py-1 text-xs font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50"
+              >
+                {isMigratingLegacy ? 'Importing...' : 'Import Into Private Vault'}
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleDismissLegacyVault()}
+                className="min-h-[32px] px-2 py-1 text-xs text-slate-400 hover:text-white"
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        )}
 
         {errorNotice && (
           <div
@@ -1098,6 +1657,7 @@ export default function App() {
                 engagementType={engagementType}
                 onUpdateSettings={updateOverlaySettings}
                 onEscalateDeepThinking={(q) => void requestAnswerForQuestion(q, true)}
+                onRegroundWithDataset={(q) => void requestAnswerForQuestion(q, undefined, true)}
                 onRecordingShortcutChange={setIsRecordingShortcut}
               />
 
@@ -1376,6 +1936,16 @@ export default function App() {
           </div>
         )}
 
+        {activeTab === 'dataset' && (
+          <PersonalDatasetPanel
+            entries={datasetEntries}
+            onSaveEntry={handleSaveDatasetEntry}
+            onSaveBatch={handleSaveDatasetBatch}
+            onDeleteEntry={handleDeleteDatasetEntry}
+            isOnline={isOnline}
+          />
+        )}
+
         {activeTab === 'chat' && (
           <CoachingChatPanel
             messages={chatMessages}
@@ -1383,6 +1953,7 @@ export default function App() {
             resume={resume}
             jobDescription={jobDescription}
             consultingBrief={consultingBrief}
+            datasetEntries={datasetEntries}
             engagementType={engagementType}
             isOnline={isOnline}
           />
@@ -1416,11 +1987,12 @@ export default function App() {
       {/* Mobile Bottom Thumb-Zone Navigation (44px+ hitboxes, <=15% sticky height cap) */}
       <nav
         aria-label="Mobile Navigation"
-        className="fixed bottom-0 left-0 right-0 z-30 grid h-[60px] grid-cols-4 items-center border-t border-slate-800 bg-[#090C10]/95 backdrop-blur-md pb-safe md:hidden"
+        className="fixed bottom-0 left-0 right-0 z-30 grid h-[60px] grid-cols-5 items-center border-t border-slate-800 bg-[#090C10]/95 backdrop-blur-md pb-safe md:hidden"
       >
         {(
           [
             { id: 'overlay', label: 'Overlay', icon: AudioLines },
+            { id: 'dataset', label: 'Dataset', icon: FolderKanban },
             { id: 'chat', label: 'Coach', icon: MessageSquare },
             { id: 'resume', label: 'Resume', icon: FileUser },
             { id: 'vault', label: 'Vault', icon: Database },

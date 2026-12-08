@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { auth } from '../firebase';
 
 export type AudioSourceKind = 'mic' | 'tab';
 
@@ -155,7 +156,9 @@ export function useLiveTranscription({
         });
 
         const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-        const ws = new WebSocket(`${protocol}//${window.location.host}/ws/transcribe`);
+        const idToken = await auth.currentUser?.getIdToken().catch(() => '');
+        const tokenQuery = idToken ? `?token=${encodeURIComponent(idToken)}` : '';
+        const ws = new WebSocket(`${protocol}//${window.location.host}/ws/transcribe${tokenQuery}`);
         wsRef.current = ws;
 
         let socketReady = false;
@@ -329,7 +332,9 @@ export function useLiveVoiceCoach(options: {
       nextStartTimeRef.current = outputCtx.currentTime;
 
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const ws = new WebSocket(`${protocol}//${window.location.host}/ws/live`);
+      const idToken = await auth.currentUser?.getIdToken().catch(() => '');
+      const tokenQuery = idToken ? `?token=${encodeURIComponent(idToken)}` : '';
+      const ws = new WebSocket(`${protocol}//${window.location.host}/ws/live${tokenQuery}`);
       wsRef.current = ws;
 
       const source = inputCtx.createMediaStreamSource(stream);

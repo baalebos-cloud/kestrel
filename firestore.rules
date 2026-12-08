@@ -1,0 +1,268 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Default-Deny Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Reusable Hardened Primitives
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function parentUserExists(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId));
+    }
+
+    function isValidOptionalString(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isValidStringList(data, field, maxItems) {
+      return !(field in data) || (
+        data[field] is list &&
+        data[field].size() <= maxItems &&
+        (data[field].size() == 0 || data[field][0] is string)
+      );
+    }
+
+    function isValidNumberList(data, field, maxItems) {
+      return !(field in data) || (
+        data[field] is list &&
+        data[field].size() <= maxItems &&
+        (data[field].size() == 0 || data[field][0] is number)
+      );
+    }
+
+    // Validation Blueprint: UserAccount
+    function isValidUserAccount(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'uid', 'displayName', 'email', 'photoUrl', 'migratedLocalVault', 'createdAt', 'updatedAt'
+        ]) &&
+        data.uid is string && data.uid == userId && data.uid == request.auth.uid &&
+        isValidId(data.uid) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
+        isValidOptionalString(data, 'displayName', 160) &&
+        isValidOptionalString(data, 'photoUrl', 512) &&
+        (!('migratedLocalVault' in data) || data.migratedLocalVault is bool) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: UserContextDoc
+    function isValidContextId(contextId) {
+      return contextId in ['resume', 'jobDescription', 'consultingBrief', 'overlaySettings'];
+    }
+
+    function isValidUserContextDoc(data, userId, contextId) {
+      return data.keys().hasAll(['ownerId', 'kind', 'payload', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerId', 'kind', 'payload', 'createdAt', 'updatedAt']) &&
+        data.ownerId is string && data.ownerId == userId && data.ownerId == request.auth.uid &&
+        data.kind is string && data.kind == contextId && isValidContextId(data.kind) &&
+        data.payload is map &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: PersonalDatasetEntry
+    function isValidDatasetEntry(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'entryType', 'category', 'title', 'priorityWeight', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'entryType', 'category', 'title', 'question', 'answer',
+          'situation', 'task', 'action', 'result', 'companyOrProject',
+          'pinnedFacts', 'tags', 'triggerPrompts', 'priorityWeight',
+          'embedding', 'embeddingModel', 'lexicalTokens', 'createdAt', 'updatedAt'
+        ]) &&
+        data.ownerId is string && data.ownerId == userId && data.ownerId == request.auth.uid &&
+        data.entryType in ['qa', 'star'] &&
+        data.category in ['technical', 'behavioral', 'system_design', 'advisory'] &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+        isValidOptionalString(data, 'question', 1200) &&
+        isValidOptionalString(data, 'answer', 6000) &&
+        isValidOptionalString(data, 'situation', 2000) &&
+        isValidOptionalString(data, 'task', 2000) &&
+        isValidOptionalString(data, 'action', 3500) &&
+        isValidOptionalString(data, 'result', 2500) &&
+        isValidOptionalString(data, 'companyOrProject', 200) &&
+        isValidOptionalString(data, 'embeddingModel', 80) &&
+        isValidStringList(data, 'pinnedFacts', 12) &&
+        isValidStringList(data, 'tags', 12) &&
+        isValidStringList(data, 'triggerPrompts', 10) &&
+        isValidNumberList(data, 'embedding', 512) &&
+        isValidStringList(data, 'lexicalTokens', 64) &&
+        data.priorityWeight is number && data.priorityWeight >= 0.1 && data.priorityWeight <= 5.0 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: CoachingSessionRecord
+    function isValidSessionRecord(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'title', 'company', 'role', 'notes', 'transcript', 'answers', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'title', 'company', 'role', 'notes', 'transcript', 'answers', 'createdAt', 'updatedAt'
+        ]) &&
+        data.ownerId is string && data.ownerId == userId && data.ownerId == request.auth.uid &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+        data.company is string && data.company.size() <= 160 &&
+        data.role is string && data.role.size() <= 160 &&
+        data.notes is string && data.notes.size() <= 8000 &&
+        data.transcript is list && data.transcript.size() <= 300 &&
+        (data.transcript.size() == 0 || data.transcript[0] is map) &&
+        data.answers is list && data.answers.size() <= 100 &&
+        (data.answers.size() == 0 || data.answers[0] is map) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint: CoachingChatMessage
+    function isValidChatMessage(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'role', 'text', 'clientTimestamp', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'role', 'text', 'modelUsed', 'deepThinking', 'clientTimestamp', 'createdAt', 'updatedAt'
+        ]) &&
+        data.ownerId is string && data.ownerId == userId && data.ownerId == request.auth.uid &&
+        data.role in ['user', 'assistant'] &&
+        data.text is string && data.text.size() >= 1 && data.text.size() <= 16000 &&
+        isValidOptionalString(data, 'modelUsed', 120) &&
+        (!('deepThinking' in data) || data.deepThinking is bool) &&
+        data.clientTimestamp is number &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // User Account Root Document (No blanket list allowed)
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId) && (resource == null || resource.data.uid == request.auth.uid);
+      allow create: if isOwner(userId) &&
+        isValidId(userId) &&
+        isValidUserAccount(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isOwner(userId) &&
+        isValidId(userId) &&
+        isValidUserAccount(incoming(), userId) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName', 'email', 'photoUrl', 'migratedLocalVault', 'updatedAt'
+        ]);
+      allow delete: if isOwner(userId) && isValidId(userId);
+
+      // Context Profiles (Resume, JD, Consulting Brief, Overlay Settings)
+      match /context/{contextId} {
+        allow get: if isOwner(userId) && isValidId(contextId) && isValidContextId(contextId);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isOwner(userId) &&
+          isValidId(contextId) &&
+          isValidContextId(contextId) &&
+          isValidUserContextDoc(incoming(), userId, contextId) &&
+          parentUserExists(userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+        allow update: if isOwner(userId) &&
+          isValidId(contextId) &&
+          isValidContextId(contextId) &&
+          isValidUserContextDoc(incoming(), userId, contextId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().kind == existing().kind &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['payload', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(contextId) && isValidContextId(contextId);
+      }
+
+      // Personal Dataset Entries (Q&A pairs + STAR Story Bank)
+      match /datasetEntries/{entryId} {
+        allow get: if isOwner(userId) && isValidId(entryId) && (resource == null || existing().ownerId == request.auth.uid);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isOwner(userId) &&
+          isValidId(entryId) &&
+          isValidDatasetEntry(incoming(), userId) &&
+          parentUserExists(userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+        allow update: if isOwner(userId) &&
+          isValidId(entryId) &&
+          isValidDatasetEntry(incoming(), userId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'entryType', 'category', 'title', 'question', 'answer',
+            'situation', 'task', 'action', 'result', 'companyOrProject',
+            'pinnedFacts', 'tags', 'triggerPrompts', 'priorityWeight',
+            'embedding', 'embeddingModel', 'lexicalTokens', 'updatedAt'
+          ]);
+        allow delete: if isOwner(userId) && isValidId(entryId) && existing().ownerId == request.auth.uid;
+      }
+
+      // Saved Sessions & Rubric Audit History
+      match /sessions/{sessionId} {
+        allow get: if isOwner(userId) && isValidId(sessionId) && (resource == null || existing().ownerId == request.auth.uid);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isOwner(userId) &&
+          isValidId(sessionId) &&
+          isValidSessionRecord(incoming(), userId) &&
+          parentUserExists(userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+        allow update: if isOwner(userId) &&
+          isValidId(sessionId) &&
+          isValidSessionRecord(incoming(), userId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'company', 'role', 'notes', 'transcript', 'answers', 'updatedAt'
+          ]);
+        allow delete: if isOwner(userId) && isValidId(sessionId) && existing().ownerId == request.auth.uid;
+      }
+
+      // Multi-Turn Coaching Chat History
+      match /chatMessages/{messageId} {
+        allow get: if isOwner(userId) && isValidId(messageId) && (resource == null || existing().ownerId == request.auth.uid);
+        allow list: if isOwner(userId) && existing().ownerId == request.auth.uid;
+        allow create: if isOwner(userId) &&
+          isValidId(messageId) &&
+          isValidChatMessage(incoming(), userId) &&
+          parentUserExists(userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+        allow update: if isOwner(userId) &&
+          isValidId(messageId) &&
+          isValidChatMessage(incoming(), userId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['text', 'modelUsed', 'deepThinking', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(messageId) && existing().ownerId == request.auth.uid;
+      }
+    }
+  }
+}

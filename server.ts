@@ -1,9 +1,12 @@
 import 'dotenv/config';
+import fs from 'fs';
 import express from 'express';
 import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
+import { getApp, getApps, initializeApp as initializeAdminApp } from 'firebase-admin/app';
+import { getAuth as getAdminAuth, type Auth as AdminAuth } from 'firebase-admin/auth';
 import {
   GoogleGenAI,
   LiveServerMessage,
@@ -31,10 +34,27 @@ import {
   sanitizeResumeProfile,
 } from './src/utils/profileSanitizer.ts';
 import {
+  buildEntrySearchableText,
+  sanitizeDatasetEntry,
+} from './src/utils/personalDataset.ts';
+import {
+  formatGroundedDatasetPromptBlock,
+  l2Normalize,
+  retrieveTopDatasetEntries,
+  type RetrievedDatasetMatch,
+} from './src/utils/hybridRetrieval.ts';
+import {
+  buildRubricAuditInput,
+  buildRubricAuditResultFromDecisions,
+  RUBRIC_QUESTIONS,
+  type RawDecisionAnswersMap,
+} from './src/utils/rubricAudit.ts';
+import {
   ProviderCooldownTracker,
   withModelFailover,
 } from './src/utils/modelFailover.ts';
 import { extractPdfTextFromBase64 } from './src/utils/pdfExtractor.ts';
+import { mergeWithHeuristicFallback } from './src/utils/resumeFallbackParser.ts';
 import { DelimitedStreamParser, META_MARKER } from './src/utils/streamDelimiter.ts';
 import {
   completeWithOpenAiCompatibleFallback,
@@ -44,7 +64,14 @@ import {
   transcribeWithFallbackProviders,
   type ChatTurnMessage,
 } from './src/utils/llmFallback.ts';
-import type { ConsultingBrief, EngagementType, JobDescriptionProfile } from './src/types.ts';
+import type {
+  ConsultingBrief,
+  DatasetCitation,
+  EngagementType,
+  JobDescriptionProfile,
+  PersonalDatasetEntry,
+  QuestionCategory,
+} from './src/types.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -52,6 +79,151 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
 const aiClientCache = new Map<string, GoogleGenAI>();
 const geminiCooldown = new ProviderCooldownTracker();
+
+let cachedAdminAuth: AdminAuth | null | undefined;
+function getAdminAuthInstance(): AdminAuth | null {
+  if (cachedAdminAuth !== undefined) return cachedAdminAuth;
+  try {
+    const configPath = path.resolve(__dirname, 'firebase-applet-config.json');
+    if (!fs.existsSync(configPath)) {
+      cachedAdminAuth = null;
+      return null;
+    }
+    const raw = JSON.parse(fs.readFileSync(configPath, 'utf8')) as { projectId?: string };
+    const projectId = raw?.projectId?.trim();
+    if (!projectId || projectId === 'remixed-project-id') {
+      cachedAdminAuth = null;
+      return null;
+    }
+    const app = getApps().length ? getApp() : initializeAdminApp({ projectId });
+    cachedAdminAuth = getAdminAuth(app);
+    return cachedAdminAuth;
+  } catch {
+    cachedAdminAuth = null;
+    return null;
+  }
+}
+
+async function verifyBearerToken(authHeader?: string): Promise<string | null> {
+  const adminAuth = getAdminAuthInstance();
+  if (!adminAuth) return null;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    throw new Error('Authentication required. Please sign in with Google.');
+  }
+  const token = authHeader.slice(7).trim();
+  if (!token) {
+    throw new Error('Missing Firebase authentication token.');
+  }
+  const decoded = await adminAuth.verifyIdToken(token);
+  if (decoded.email && decoded.email_verified === false) {
+    throw new Error('Verified email required to access Kestrel cloud services.');
+  }
+  return decoded.uid;
+}
+
+const requireFirebaseAuth: express.RequestHandler = async (req, res, next) => {
+  const adminAuth = getAdminAuthInstance();
+  if (!adminAuth) {
+    next();
+    return;
+  }
+  try {
+    const uid = await verifyBearerToken(req.headers.authorization);
+    (req as express.Request & { authUid?: string }).authUid = uid || undefined;
+    next();
+  } catch (err) {
+    res.status(401).json({
+      error: err instanceof Error ? err.message : 'Unauthorized request.',
+    });
+  }
+};
+
+async function embedTextsWithGemini(
+  texts: string[],
+  timeoutMs = 5000
+): Promise<{ vectors: number[][]; modelUsed: string }> {
+  const ai = getAiClient();
+  const cleanTexts = texts.map((t) => t.trim().slice(0, 4000) || ' ');
+  const runEmbed = async (withOutputDim: boolean) => {
+    const res = await ai.models.embedContent({
+      model: 'gemini-embedding-2',
+      contents: cleanTexts,
+      config: {
+        abortSignal: AbortSignal.timeout(timeoutMs),
+        ...(withOutputDim ? { outputDimensionality: 256 } : {}),
+      },
+    });
+    const list = res.embeddings || [];
+    return list.map((item) => l2Normalize((item.values || []).slice(0, 256)));
+  };
+
+  try {
+    const vectors = await runEmbed(true);
+    if (vectors.length === cleanTexts.length) {
+      return { vectors, modelUsed: 'gemini-embedding-2' };
+    }
+  } catch {
+    // Fallback without outputDimensionality if unsupported by runtime endpoint
+  }
+  const vectors = await runEmbed(false);
+  return { vectors, modelUsed: 'gemini-embedding-2' };
+}
+
+async function embedQueryFastForRetrieval(
+  question: string,
+  entries: PersonalDatasetEntry[]
+): Promise<number[] | null> {
+  if (!hasGeminiKey()) return null;
+  const hasEntryVectors = entries.some((e) => e.embedding && e.embedding.length > 0);
+  if (!hasEntryVectors) return null;
+  const hasExternalFallback = getConfiguredFallbackProviders().length > 0;
+  if (!geminiCooldown.shouldAttemptPrimary(hasExternalFallback)) return null;
+  try {
+    const { vectors } = await embedTextsWithGemini([question], 650);
+    return vectors[0] || null;
+  } catch {
+    return null;
+  }
+}
+
+async function retrieveDatasetContextForPrompt(opts: {
+  question: string;
+  categoryHint?: QuestionCategory;
+  rawDatasetEntries?: unknown[];
+  topK?: number;
+}): Promise<{
+  matches: RetrievedDatasetMatch[];
+  citations: DatasetCitation[];
+  promptBlock: string;
+}> {
+  const rawList = Array.isArray(opts.rawDatasetEntries) ? opts.rawDatasetEntries.slice(0, 250) : [];
+  if (rawList.length === 0) {
+    return { matches: [], citations: [], promptBlock: '' };
+  }
+  const safeEntries = rawList
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item) => sanitizeDatasetEntry(item));
+
+  if (safeEntries.length === 0) {
+    return { matches: [], citations: [], promptBlock: '' };
+  }
+
+  const queryEmbedding = await embedQueryFastForRetrieval(opts.question, safeEntries);
+  const matches = retrieveTopDatasetEntries({
+    query: opts.question,
+    queryEmbedding,
+    categoryHint: opts.categoryHint,
+    entries: safeEntries,
+    topK: opts.topK ?? 4,
+    minScore: 0.14,
+  });
+
+  return {
+    matches,
+    citations: matches.map((m) => m.citation),
+    promptBlock: formatGroundedDatasetPromptBlock(matches),
+  };
+}
 
 function hasGeminiKey(): boolean {
   return Boolean(process.env.GEMINI_API_KEY?.trim());
@@ -258,27 +430,71 @@ const GITHUB_FETCH_HEADERS = {
   Accept: 'application/vnd.github+json',
 };
 
-async function fetchPublicHtmlText(url: string): Promise<{ text: string; isSparse: boolean }> {
-  const res = await fetch(url, {
-    headers: {
-      'User-Agent': 'Mozilla/5.0 (compatible; KestrelInterviewCopilot/1.0)',
-      Accept: 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8',
-    },
-    redirect: 'follow',
-    signal: AbortSignal.timeout(8000),
-  });
-  if (res.url && !isSafePublicUrl(res.url)) {
-    throw new Error('Redirected to a restricted host.');
+async function fetchReadableViaJina(url: string): Promise<string> {
+  if (!isSafePublicUrl(url)) return '';
+  try {
+    const res = await fetch(`https://r.jina.ai/${url}`, {
+      headers: {
+        'User-Agent': 'KestrelInterviewCopilot/1.0',
+        Accept: 'text/plain, text/markdown;q=0.9',
+        'X-Return-Format': 'markdown',
+      },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) return '';
+    const text = (await res.text()).replace(/\s+\n/g, '\n').trim();
+    return text.slice(0, 12000);
+  } catch {
+    return '';
   }
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status}`);
+}
+
+async function fetchPublicHtmlText(
+  url: string
+): Promise<{ text: string; isSparse: boolean; viaReader?: boolean }> {
+  let directError: Error | null = null;
+  try {
+    const res = await fetch(url, {
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        Accept: 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'en-US,en;q=0.9',
+      },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(7000),
+    });
+    if (res.url && !isSafePublicUrl(res.url)) {
+      throw new Error('Redirected to a restricted host.');
+    }
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    const body = await res.text();
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    const text = contentType.includes('text/plain')
+      ? body.trim().slice(0, 10000)
+      : extractReadableHtmlText(body, 10000);
+    if (text.length >= 320) {
+      return { text, isSparse: false };
+    }
+    // Sparse JS/SPA page — try headless markdown reader before returning partial text
+    const readerText = await fetchReadableViaJina(url);
+    if (readerText.length >= 160) {
+      return { text: readerText, isSparse: false, viaReader: true };
+    }
+    return { text, isSparse: true };
+  } catch (err) {
+    directError = err instanceof Error ? err : new Error(String(err));
+    if (directError.message === 'Redirected to a restricted host.') {
+      throw directError;
+    }
+    const readerText = await fetchReadableViaJina(url);
+    if (readerText.length >= 160) {
+      return { text: readerText, isSparse: false, viaReader: true };
+    }
+    throw directError;
   }
-  const body = await res.text();
-  const contentType = (res.headers.get('content-type') || '').toLowerCase();
-  const text = contentType.includes('text/plain')
-    ? body.trim().slice(0, 10000)
-    : extractReadableHtmlText(body, 10000);
-  return { text, isSparse: text.length < 320 };
 }
 
 async function fetchGitHubUserContext(
@@ -291,8 +507,18 @@ async function fetchGitHubUserContext(
   fallbackProjects: Array<{ name: string; impact: string; techStack: string[] }>;
   status: ImportedSourceStatus;
 }> {
+  type GhRepoRow = {
+    name: string;
+    description?: string | null;
+    language?: string | null;
+    stargazers_count?: number;
+    topics?: string[];
+    homepage?: string | null;
+    fork?: boolean;
+  };
+
   try {
-    const [userRes, reposRes] = await Promise.all([
+    const [userRes, page1Res] = await Promise.all([
       fetch(`https://api.github.com/users/${encodeURIComponent(owner)}`, {
         headers: GITHUB_FETCH_HEADERS,
         signal: AbortSignal.timeout(8000),
@@ -300,7 +526,7 @@ async function fetchGitHubUserContext(
       fetch(
         `https://api.github.com/users/${encodeURIComponent(
           owner
-        )}/repos?sort=updated&per_page=10&type=owner`,
+        )}/repos?sort=updated&per_page=100&page=1&type=owner`,
         {
           headers: GITHUB_FETCH_HEADERS,
           signal: AbortSignal.timeout(8000),
@@ -308,7 +534,7 @@ async function fetchGitHubUserContext(
       ),
     ]);
 
-    if (userRes.status === 403 || reposRes.status === 403) {
+    if (userRes.status === 403 || page1Res.status === 403) {
       const htmlFallback = await fetchPublicHtmlText(originalUrl);
       return {
         text: `GitHub Profile (${originalUrl}):\n${htmlFallback.text}`,
@@ -338,23 +564,55 @@ async function fetchGitHubUserContext(
       public_repos?: number;
     };
 
-    const reposRaw = reposRes.ok
-      ? ((await reposRes.json()) as Array<{
-          name: string;
-          description?: string | null;
-          language?: string | null;
-          stargazers_count?: number;
-          topics?: string[];
-          homepage?: string | null;
-          fork?: boolean;
-        }>)
-      : [];
+    const page1Repos = page1Res.ok ? ((await page1Res.json()) as GhRepoRow[]) : [];
+    const reposRaw: GhRepoRow[] = [...page1Repos];
 
-    const prioritizedRepos = reposRaw
+    // Paginate additional pages (up to 300 public repositories total) when page 1 is full
+    if (page1Repos.length === 100) {
+      for (const pageNum of [2, 3]) {
+        const nextRes = await fetch(
+          `https://api.github.com/users/${encodeURIComponent(
+            owner
+          )}/repos?sort=updated&per_page=100&page=${pageNum}&type=owner`,
+          {
+            headers: GITHUB_FETCH_HEADERS,
+            signal: AbortSignal.timeout(6000),
+          }
+        ).catch(() => null);
+        if (!nextRes || !nextRes.ok) break;
+        const pageItems = (await nextRes.json()) as GhRepoRow[];
+        if (!Array.isArray(pageItems) || pageItems.length === 0) break;
+        reposRaw.push(...pageItems);
+        if (pageItems.length < 100) break;
+      }
+    }
+
+    const prioritizedRepos = [...reposRaw]
       .filter((r) => !r.fork || (r.stargazers_count || 0) > 0 || Boolean(r.description))
-      .slice(0, 8);
+      .sort((a, b) => {
+        const scoreA =
+          (a.fork ? 0 : 10) +
+          (a.description ? 5 : 0) +
+          (a.homepage ? 3 : 0) +
+          Math.min(a.stargazers_count || 0, 20);
+        const scoreB =
+          (b.fork ? 0 : 10) +
+          (b.description ? 5 : 0) +
+          (b.homepage ? 3 : 0) +
+          Math.min(b.stargazers_count || 0, 20);
+        return scoreB - scoreA;
+      });
 
-    const readmeCandidates = prioritizedRepos.slice(0, 3);
+    const profileReadmeRepo = prioritizedRepos.find(
+      (r) => r.name.toLowerCase() === owner.toLowerCase()
+    );
+    const readmeCandidates = Array.from(
+      new Set([
+        ...(profileReadmeRepo ? [profileReadmeRepo] : []),
+        ...prioritizedRepos.filter((r) => r.name.toLowerCase() !== owner.toLowerCase()).slice(0, 5),
+      ])
+    );
+
     const readmes = await Promise.all(
       readmeCandidates.map(async (repo) => {
         try {
@@ -367,7 +625,7 @@ async function fetchGitHubUserContext(
                 'User-Agent': 'kestrel-interview-copilot',
                 Accept: 'application/vnd.github.raw+json',
               },
-              signal: AbortSignal.timeout(4000),
+              signal: AbortSignal.timeout(3500),
             }
           );
           if (!rRes.ok) return null;
@@ -395,18 +653,22 @@ async function fetchGitHubUserContext(
       )
     );
 
-    const fallbackProjects = prioritizedRepos
-      .filter((r) => r.description || r.language || r.homepage)
-      .slice(0, 6)
-      .map((r) => ({
+    const fallbackProjects = prioritizedRepos.slice(0, 36).map((r) => {
+      const readmeExcerpt = readmeMap.get(r.name);
+      const stack = Array.from(
+        new Set([r.language || '', ...(r.topics || [])].filter(Boolean))
+      );
+      return {
         name: r.name,
         impact:
           r.description?.trim() ||
-          `Public GitHub project${r.homepage ? ` deployed at ${r.homepage}` : ''}`,
-        techStack: Array.from(
-          new Set([r.language || '', ...(r.topics || [])].filter(Boolean))
-        ),
-      }));
+          (readmeExcerpt ? readmeExcerpt.slice(0, 180) : '') ||
+          `Public GitHub repository${stack.length ? ` (${stack.join(', ')})` : ''}${
+            r.homepage ? ` deployed at ${r.homepage}` : ''
+          }`,
+        techStack: stack,
+      };
+    });
 
     const lines: string[] = [
       `GitHub Profile: ${originalUrl}`,
@@ -415,8 +677,8 @@ async function fetchGitHubUserContext(
       user.company ? `Company: ${user.company}` : '',
       user.location ? `Location: ${user.location}` : '',
       user.blog ? `Website: ${user.blog}` : '',
-      `Public Repositories (${prioritizedRepos.length} shown):`,
-      ...prioritizedRepos.map((r) => {
+      `Public Repositories (${prioritizedRepos.length} of ${user.public_repos ?? prioritizedRepos.length} indexed):`,
+      ...prioritizedRepos.slice(0, 60).map((r) => {
         const meta = [
           r.language ? `lang: ${r.language}` : '',
           r.stargazers_count ? `stars: ${r.stargazers_count}` : '',
@@ -555,10 +817,62 @@ async function createApp() {
       ok: true,
       hasKey: hasGeminiKey(),
       hasGroqKey: Boolean(process.env.GROQ_API_KEY?.trim()),
-      hasOpenAiKey: Boolean(process.env.OPENAI_API_KEY?.trim()),
+      hasOpenAiKey: Boolean(
+        process.env.OPENAI_API_KEY?.trim() || process.env.OPENROUTER_API_KEY?.trim()
+      ),
       fallbackProviders: fallbackProviders.map((p) => p.label),
       geminiCoolingDown: geminiCooldown.isCoolingDown(),
+      authEnabled: Boolean(getAdminAuthInstance()),
     });
+  });
+
+  // Protect all AI & user-data routes with verified Firebase ID tokens when configured
+  app.use('/api/resume', requireFirebaseAuth);
+  app.use('/api/consulting', requireFirebaseAuth);
+  app.use('/api/job', requireFirebaseAuth);
+  app.use('/api/dataset', requireFirebaseAuth);
+  app.use('/api/interview', requireFirebaseAuth);
+
+  // 0. Personal Dataset Batch Vectorization via gemini-embedding-2
+  app.post('/api/dataset/embed', async (req, res) => {
+    try {
+      const { entries } = req.body as {
+        entries?: Array<{ id?: string; text?: string } | Record<string, unknown>>;
+      };
+      if (!Array.isArray(entries) || entries.length === 0) {
+        res.status(400).json({ error: 'At least one dataset entry is required for indexing.' });
+        return;
+      }
+      if (!hasGeminiKey()) {
+        res.status(503).json({ error: 'GEMINI_API_KEY is required for Gemini Embedding-2 indexing.' });
+        return;
+      }
+
+      const capped = entries.slice(0, 40);
+      const ids: string[] = [];
+      const texts: string[] = [];
+      for (const item of capped) {
+        const id = safeTrimmedString((item as { id?: unknown }).id) || `ds-${ids.length}`;
+        const directText = safeTrimmedString((item as { text?: unknown }).text);
+        const searchText =
+          directText || buildEntrySearchableText(sanitizeDatasetEntry(item as Record<string, unknown>));
+        ids.push(id);
+        texts.push(searchText || id);
+      }
+
+      const { vectors, modelUsed } = await embedTextsWithGemini(texts, 8000);
+      res.json({
+        vectors: ids.map((id, idx) => ({
+          id,
+          embedding: vectors[idx] || [],
+          modelUsed,
+        })),
+        modelUsed,
+      });
+    } catch (err) {
+      const { status, message } = formatGeminiError(err);
+      res.status(status).json({ error: message });
+    }
   });
 
   // 1. Resume Parsing (fast extraction with gemini-3.1-flash-lite, supports plain text & PDF inlineData)
@@ -576,18 +890,43 @@ async function createApp() {
         return;
       }
 
-      const promptSuffix = `Extract structured interview context from this candidate resume.${
-        targetRole ? ` Target Role override: ${targetRole}.` : ''
-      } Also include "extractedText": a clean, plain-text, human-readable version of the resume (not JSON, no markdown code blocks). Return strictly valid JSON with keys: fullName, targetRole, yearsExperience, summary, extractedText, coreSkills (string[]), projects ({name, impact, techStack}[]).`;
+      const cleanTargetRole = safeTrimmedString(targetRole);
+      const roleHint =
+        cleanTargetRole && cleanTargetRole.toLowerCase() !== 'software engineer'
+          ? cleanTargetRole
+          : '';
 
-      const textPrompt = `${promptSuffix}\n\nResume:\n${(rawText || '').slice(0, 12000)}`;
-      const contents = fileBase64
+      let extractedPdfText = '';
+      if (fileBase64) {
+        extractedPdfText = await extractPdfTextFromBase64(fileBase64).catch(() => '');
+      }
+
+      const readableSourceText =
+        extractedPdfText.trim().length >= 30 ? extractedPdfText : safeTrimmedString(rawText);
+      const needsScannedPdfOcr = Boolean(fileBase64 && readableSourceText.trim().length < 30);
+
+      const promptSuffix = needsScannedPdfOcr
+        ? `Extract structured interview context from this candidate resume.${
+            roleHint ? ` Target Role preference: ${roleHint}.` : ''
+          } Also include "extractedText": a clean, plain-text version of the resume. Return strictly valid JSON with keys: fullName, targetRole, yearsExperience, summary, extractedText, coreSkills (string[]), projects ({name, impact, techStack}[]).`
+        : `Extract structured interview context from this candidate resume.${
+            roleHint ? ` Target Role preference: ${roleHint}.` : ''
+          } Return strictly valid, compact JSON with keys:
+- fullName: candidate full name from the header
+- targetRole: specific engineering title from the resume
+- yearsExperience: short string e.g. "5+ years"
+- summary: concise 2-sentence pitch summary grounded in the resume
+- coreSkills: array of up to 18 key technologies, frameworks, and languages
+- projects: array of 3 to 6 notable projects or roles, each with { name, impact (1 factual sentence), techStack (string[]) }`;
+
+      const textPrompt = `${promptSuffix}\n\nResume:\n${readableSourceText.slice(0, 12000)}`;
+      const contents = needsScannedPdfOcr
         ? {
             parts: [
               {
                 inlineData: {
                   mimeType: mimeType || 'application/pdf',
-                  data: fileBase64,
+                  data: fileBase64!,
                 },
               },
               { text: promptSuffix },
@@ -596,91 +935,105 @@ async function createApp() {
         : textPrompt;
 
       const hasExternalFallback = getConfiguredFallbackProviders().length > 0;
-      let extractedPdfText = '';
-      const { text: rawResponseText, modelUsed } = await runTextWithGeminiOrFallback({
-        geminiFn: () => {
-          const ai = getAiClient();
-          return withModelFailover(
-            'gemini-3.1-flash-lite',
-            'gemini-4-hydrogen',
-            (modelToUse, signal) =>
-              ai.models.generateContent({
-                model: modelToUse,
-                contents,
-                config: {
-                  abortSignal: signal,
-                  thinkingConfig: {
-                    thinkingLevel:
-                      modelToUse === 'gemini-3.1-flash-lite'
-                        ? ThinkingLevel.MINIMAL
-                        : ThinkingLevel.LOW,
-                  },
-                  systemInstruction:
-                    'You extract concise, factual resume highlights for live interview grounding. Return strictly valid JSON matching the schema.',
-                  responseMimeType: 'application/json',
-                  responseSchema: {
-                    type: Type.OBJECT,
-                    properties: {
-                      fullName: { type: Type.STRING },
-                      targetRole: { type: Type.STRING },
-                      yearsExperience: { type: Type.STRING },
-                      summary: { type: Type.STRING },
-                      extractedText: { type: Type.STRING },
-                      coreSkills: {
-                        type: Type.ARRAY,
-                        items: { type: Type.STRING },
-                      },
-                      projects: {
-                        type: Type.ARRAY,
-                        items: {
-                          type: Type.OBJECT,
-                          properties: {
-                            name: { type: Type.STRING },
-                            impact: { type: Type.STRING },
-                            techStack: {
-                              type: Type.ARRAY,
-                              items: { type: Type.STRING },
+      let rawResponseText = '';
+      let modelUsed = 'local-heuristic';
+
+      try {
+        const llmResult = await runTextWithGeminiOrFallback({
+          geminiFn: () => {
+            const ai = getAiClient();
+            return withModelFailover(
+              'gemini-3.1-flash-lite',
+              'gemini-4-hydrogen',
+              (modelToUse, signal) =>
+                ai.models.generateContent({
+                  model: modelToUse,
+                  contents,
+                  config: {
+                    abortSignal: signal,
+                    thinkingConfig: {
+                      thinkingLevel:
+                        modelToUse === 'gemini-3.1-flash-lite'
+                          ? ThinkingLevel.MINIMAL
+                          : ThinkingLevel.LOW,
+                    },
+                    systemInstruction:
+                      'You extract concise, factual resume highlights for live interview grounding. Return strictly valid JSON matching the schema.',
+                    responseMimeType: 'application/json',
+                    responseSchema: {
+                      type: Type.OBJECT,
+                      properties: {
+                        fullName: { type: Type.STRING },
+                        targetRole: { type: Type.STRING },
+                        yearsExperience: { type: Type.STRING },
+                        summary: { type: Type.STRING },
+                        ...(needsScannedPdfOcr ? { extractedText: { type: Type.STRING } } : {}),
+                        coreSkills: {
+                          type: Type.ARRAY,
+                          items: { type: Type.STRING },
+                        },
+                        projects: {
+                          type: Type.ARRAY,
+                          items: {
+                            type: Type.OBJECT,
+                            properties: {
+                              name: { type: Type.STRING },
+                              impact: { type: Type.STRING },
+                              techStack: {
+                                type: Type.ARRAY,
+                                items: { type: Type.STRING },
+                              },
                             },
                           },
                         },
                       },
                     },
                   },
-                },
-              }),
-            {
-              attemptTimeoutMs: hasExternalFallback ? 4000 : 15000,
-              fallbackTimeoutMs: hasExternalFallback ? 2500 : 12000,
-              skipThirdAttempt: hasExternalFallback,
-            }
-          );
-        },
-        systemInstruction:
-          'You extract concise, factual resume highlights for live interview grounding. Return strictly valid JSON.',
-        prompt: async () => {
-          if (!fileBase64) return textPrompt;
-          extractedPdfText = await extractPdfTextFromBase64(fileBase64);
-          if (extractedPdfText.trim().length < 15) {
-            throw new Error(
-              'This PDF appears to be a scanned image with no selectable text. Paste your resume text directly below.'
+                }),
+              {
+                attemptTimeoutMs: hasExternalFallback ? 4000 : 15000,
+                fallbackTimeoutMs: hasExternalFallback ? 2500 : 12000,
+                skipThirdAttempt: hasExternalFallback,
+              }
             );
-          }
-          return `${promptSuffix}\n\nResume:\n${extractedPdfText.slice(0, 12000)}`;
-        },
-        jsonMode: true,
-        maxTokens: 1600,
-        fallbackTimeoutMs: 7000,
-      });
+          },
+          systemInstruction:
+            'You extract concise, factual resume highlights for live interview grounding. Return strictly valid JSON.',
+          prompt: async () => {
+            if (needsScannedPdfOcr) {
+              throw new Error(
+                'This PDF appears to be a scanned image with no selectable text. Paste your resume text directly below.'
+              );
+            }
+            return textPrompt;
+          },
+          jsonMode: true,
+          maxTokens: 1400,
+          fallbackTimeoutMs: 7000,
+        });
+        rawResponseText = llmResult.text;
+        modelUsed = llmResult.modelUsed;
+      } catch (err) {
+        if (readableSourceText.trim().length < 30) {
+          throw err;
+        }
+      }
 
       const parsed = safeParseJsonServer<Record<string, unknown>>(rawResponseText, {});
-      const sanitized = sanitizeResumeProfile(parsed, {
-        targetRole: targetRole ? safeTrimmedString(targetRole) : undefined,
-        rawText: extractedPdfText || safeTrimmedString(rawText),
+      const baseSanitized = sanitizeResumeProfile(parsed, {
+        targetRole: roleHint || undefined,
+        rawText: readableSourceText,
       });
+      const finalProfile = mergeWithHeuristicFallback(
+        baseSanitized,
+        baseSanitized.rawText || readableSourceText,
+        roleHint || undefined
+      );
+
       res.json({
         profile: {
-          ...sanitized,
-          extractedText: sanitized.rawText,
+          ...finalProfile,
+          extractedText: finalProfile.rawText,
         },
         modelUsed,
       });
@@ -772,7 +1125,9 @@ async function createApp() {
               status: page.isSparse ? 'partial' : 'ok',
               detail: page.isSparse
                 ? 'Minimal static text detected; enriching via URL context'
-                : `Extracted ${page.text.length.toLocaleString()} chars of portfolio content`,
+                : `Extracted ${page.text.length.toLocaleString()} chars of ${
+                    kind === 'portfolio' ? 'portfolio' : 'site'
+                  } content${page.viaReader ? ' (via rendered fallback)' : ''}`,
             });
           } catch (err) {
             sparseUrls.push(url);
@@ -848,7 +1203,7 @@ async function createApp() {
         return;
       }
 
-      const combinedDossier = collectedTexts.join('\n\n---\n\n').slice(0, 12000);
+      const combinedDossier = collectedTexts.join('\n\n---\n\n').slice(0, 20000);
       const extractionPrompt = `Extract structured interview context from these fetched candidate sources.${
         targetRole ? ` Target Role preference: ${targetRole}.` : ''
       }\n\nSources:\n${combinedDossier}\n\nReturn compact JSON with keys:
@@ -856,76 +1211,84 @@ async function createApp() {
 - targetRole: concise engineering title
 - yearsExperience: optional short string
 - summary: concise 2-sentence engineering bio citing real focus areas
-- coreSkills: up to 16 concrete technologies/frameworks/tools (short strings)
-- projects: 5 to 8 notable projects combining portfolio highlights AND GitHub repositories, each with name, a non-empty 1-sentence factual description/impact, and techStack array`;
+- coreSkills: up to 20 concrete technologies/frameworks/tools (short strings)
+- projects: 6 to 12 flagship projects combining portfolio highlights AND top GitHub repositories, each with name, a non-empty 1-sentence factual description/impact, and techStack array`;
 
-      const { text: primaryRawText, modelUsed: initialModel } = await runTextWithGeminiOrFallback({
-        geminiFn: () => {
-          const ai = getAiClient();
-          return withModelFailover(
-            'gemini-3.1-flash-lite',
-            'gemini-4-hydrogen',
-            (modelToUse, signal) =>
-              ai.models.generateContent({
-                model: modelToUse,
-                contents: extractionPrompt,
-                config: {
-                  abortSignal: signal,
-                  thinkingConfig: {
-                    thinkingLevel:
-                      modelToUse === 'gemini-3.1-flash-lite'
-                        ? ThinkingLevel.MINIMAL
-                        : ThinkingLevel.LOW,
-                  },
-                  ...(modelToUse === 'gemini-3.1-flash-lite' ? { maxOutputTokens: 1600 } : {}),
-                  systemInstruction:
-                    'Return strictly valid, compact JSON matching the schema. Only state facts present in the provided sources. Never leave project impact empty.',
-                  responseMimeType: 'application/json',
-                  responseSchema: {
-                    type: Type.OBJECT,
-                    properties: {
-                      fullName: { type: Type.STRING },
-                      targetRole: { type: Type.STRING },
-                      yearsExperience: { type: Type.STRING },
-                      summary: { type: Type.STRING },
-                      coreSkills: {
-                        type: Type.ARRAY,
-                        items: { type: Type.STRING },
-                      },
-                      projects: {
-                        type: Type.ARRAY,
-                        items: {
-                          type: Type.OBJECT,
-                          properties: {
-                            name: { type: Type.STRING },
-                            impact: { type: Type.STRING },
-                            techStack: {
-                              type: Type.ARRAY,
-                              items: { type: Type.STRING },
+      let primaryRawText = '';
+      let finalModelUsed = 'local-heuristic';
+      try {
+        const llmOut = await runTextWithGeminiOrFallback({
+          geminiFn: () => {
+            const ai = getAiClient();
+            return withModelFailover(
+              'gemini-3.1-flash-lite',
+              'gemini-4-hydrogen',
+              (modelToUse, signal) =>
+                ai.models.generateContent({
+                  model: modelToUse,
+                  contents: extractionPrompt,
+                  config: {
+                    abortSignal: signal,
+                    thinkingConfig: {
+                      thinkingLevel:
+                        modelToUse === 'gemini-3.1-flash-lite'
+                          ? ThinkingLevel.MINIMAL
+                          : ThinkingLevel.LOW,
+                    },
+                    ...(modelToUse === 'gemini-3.1-flash-lite' ? { maxOutputTokens: 1600 } : {}),
+                    systemInstruction:
+                      'Return strictly valid, compact JSON matching the schema. Only state facts present in the provided sources. Never leave project impact empty.',
+                    responseMimeType: 'application/json',
+                    responseSchema: {
+                      type: Type.OBJECT,
+                      properties: {
+                        fullName: { type: Type.STRING },
+                        targetRole: { type: Type.STRING },
+                        yearsExperience: { type: Type.STRING },
+                        summary: { type: Type.STRING },
+                        coreSkills: {
+                          type: Type.ARRAY,
+                          items: { type: Type.STRING },
+                        },
+                        projects: {
+                          type: Type.ARRAY,
+                          items: {
+                            type: Type.OBJECT,
+                            properties: {
+                              name: { type: Type.STRING },
+                              impact: { type: Type.STRING },
+                              techStack: {
+                                type: Type.ARRAY,
+                                items: { type: Type.STRING },
+                              },
                             },
+                            required: ['name', 'impact', 'techStack'],
                           },
-                          required: ['name', 'impact', 'techStack'],
                         },
                       },
+                      required: ['fullName', 'targetRole', 'summary', 'coreSkills', 'projects'],
                     },
-                    required: ['fullName', 'targetRole', 'summary', 'coreSkills', 'projects'],
                   },
-                },
-              }),
-            {
-              attemptTimeoutMs: hasExternalFallback ? 4000 : 12000,
-              fallbackTimeoutMs: hasExternalFallback ? 2500 : 10000,
-              skipThirdAttempt: hasExternalFallback,
-            }
-          );
-        },
-        systemInstruction:
-          'Return strictly valid, compact JSON. Only state facts present in the provided sources. Never leave project impact empty.',
-        prompt: extractionPrompt,
-        jsonMode: true,
-        maxTokens: 1600,
-        fallbackTimeoutMs: 7000,
-      });
+                }),
+              {
+                attemptTimeoutMs: hasExternalFallback ? 4000 : 12000,
+                fallbackTimeoutMs: hasExternalFallback ? 2500 : 10000,
+                skipThirdAttempt: hasExternalFallback,
+              }
+            );
+          },
+          systemInstruction:
+            'Return strictly valid, compact JSON. Only state facts present in the provided sources. Never leave project impact empty.',
+          prompt: extractionPrompt,
+          jsonMode: true,
+          maxTokens: 1600,
+          fallbackTimeoutMs: 7000,
+        });
+        primaryRawText = llmOut.text;
+        finalModelUsed = llmOut.modelUsed;
+      } catch {
+        // Proceed cleanly with GitHub metadata and portfolio content even if LLM APIs throttle
+      }
 
       type ExtractedLinksShape = {
         fullName?: string;
@@ -936,18 +1299,17 @@ async function createApp() {
         projects?: Array<{ name: string; impact?: string; techStack?: string[] }>;
       };
 
-      const finalModelUsed = initialModel;
       const imported = safeParseJsonServer<ExtractedLinksShape>(primaryRawText, {});
 
       const resolvedSkills = normalizeStringList(
         [...normalizeStringList(imported.coreSkills, 24), ...fallbackSkillsPool],
-        18
+        24
       );
 
       const fallbackProjByName = new Map(
         fallbackProjectsPool.map((p) => [p.name.toLowerCase(), p])
       );
-      const aiProjects = normalizeResumeProjects(imported.projects, 12).map((p) => {
+      const aiProjects = normalizeResumeProjects(imported.projects, 16).map((p) => {
         const fb = fallbackProjByName.get(p.name.toLowerCase());
         return {
           name: p.name,
@@ -961,11 +1323,11 @@ async function createApp() {
         };
       });
 
-      // Supplement with GitHub repository metadata if fewer than 4 projects were extracted
+      // Supplement with all fetched GitHub repositories up to 36 entries so no public repo is dropped
       const seenProjNames = new Set(aiProjects.map((p) => p.name.toLowerCase()));
       const resolvedProjects = [...aiProjects];
       for (const fb of fallbackProjectsPool) {
-        if (resolvedProjects.length >= 8) break;
+        if (resolvedProjects.length >= 36) break;
         if (!seenProjNames.has(fb.name.toLowerCase())) {
           seenProjNames.add(fb.name.toLowerCase());
           resolvedProjects.push(fb);
@@ -1423,7 +1785,7 @@ Rules:
 
 function safeParseJsonServer<T>(raw: string | undefined, fallback: T): T {
   if (!raw) return fallback;
-  const trimmed = raw.trim();
+  const trimmed = raw.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
   const fence = trimmed.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
   const candidate = fence ? fence[1].trim() : trimmed;
   try {
@@ -1432,10 +1794,15 @@ function safeParseJsonServer<T>(raw: string | undefined, fallback: T): T {
     const start = candidate.indexOf('{');
     const end = candidate.lastIndexOf('}');
     if (start !== -1 && end > start) {
+      const slice = candidate.slice(start, end + 1);
       try {
-        return JSON.parse(candidate.slice(start, end + 1)) as T;
+        return JSON.parse(slice) as T;
       } catch {
-        return fallback;
+        try {
+          return JSON.parse(slice.replace(/[\r\n]+/g, ' ')) as T;
+        } catch {
+          return fallback;
+        }
       }
     }
   }
@@ -1455,6 +1822,7 @@ function safeParseJsonServer<T>(raw: string | undefined, fallback: T): T {
         engagementType = 'interview',
         consultingBrief = null,
         jobDescription = null,
+        datasetEntries = [],
       } = req.body as {
         question?: string;
         mode?: string;
@@ -1464,6 +1832,7 @@ function safeParseJsonServer<T>(raw: string | undefined, fallback: T): T {
         engagementType?: EngagementType;
         consultingBrief?: Partial<ConsultingBrief> | null;
         jobDescription?: Partial<JobDescriptionProfile> | null;
+        datasetEntries?: unknown[];
       };
 
       if (!question || !question.trim()) {
@@ -1481,6 +1850,12 @@ function safeParseJsonServer<T>(raw: string | undefined, fallback: T): T {
         engagementType !== 'consulting'
           ? buildJobDescriptionContextBlock(jobDescription, { compact: true })
           : '';
+      const datasetRetrieval = await retrieveDatasetContextForPrompt({
+        question,
+        categoryHint: resolvedCategory,
+        rawDatasetEntries: datasetEntries,
+        topK: 4,
+      });
       const recentContext =
         conversationContext.length > 0
           ? `\nRecent context:\n${conversationContext.slice(-4).join('\n')}`
@@ -1501,14 +1876,14 @@ Target Category: ${resolvedCategory}
 Engagement Mode: ${isConsulting ? 'Paid Consulting / Expert Advisory Call' : 'Job Interview'}
 
 ${isConsulting ? 'Consultant Profile & Portfolio' : 'Candidate Resume & Imported Links Context'}:
-${resumeBlock}${consultingBlock ? `\n\nActive Consulting Call Brief:\n${consultingBlock}` : ''}${
-        jdBlock ? `\n\nTarget Job Description:\n${jdBlock}` : ''
-      }${recentContext}
+${resumeBlock}${datasetRetrieval.promptBlock ? `\n\n${datasetRetrieval.promptBlock}` : ''}${
+        consultingBlock ? `\n\nActive Consulting Call Brief:\n${consultingBlock}` : ''
+      }${jdBlock ? `\n\nTarget Job Description:\n${jdBlock}` : ''}${recentContext}
 
 ${
   isConsulting
     ? 'Speak as a confident, independent senior technical consultant advising a client/investor peer-to-peer. Provide objective market, pricing, latency/TCO, and architectural trade-offs strictly from public facts and general engineering experience without disclosing any confidential employer/client data.'
-    : "If the question asks about experience or projects not covered in the candidate's resume or imported GitHub/portfolio context, provide an accurate, senior-level conceptual/technical answer cleanly without fabricating fake personal experience. Tailor terminology and priorities to the Target Job Description when provided."
+    : "If personal Q&A or STAR stories match in PERSONAL GROUND TRUTH DATASET, prioritize them and preserve exact metrics and project titles verbatim. Otherwise, provide an accurate, senior-level technical answer without fabricating fake personal experience. Tailor terminology to Target Job Description when provided."
 }
 
 Return a single compact JSON object with keys:
@@ -1589,7 +1964,13 @@ ${categoryInstructions}`;
         coachingTips: ['Speak at a steady conversational pace.'],
       });
       res.json({
-        answer: payload,
+        answer: {
+          ...payload,
+          ...(datasetRetrieval.citations.length > 0
+            ? { citations: datasetRetrieval.citations }
+            : {}),
+        },
+        citations: datasetRetrieval.citations,
         modelUsed,
         deepThinking,
       });
@@ -1610,6 +1991,8 @@ ${categoryInstructions}`;
       engagementType = 'interview',
       consultingBrief = null,
       jobDescription = null,
+      datasetEntries = [],
+      strictReground = false,
     } = req.body as {
       question?: string;
       mode?: string;
@@ -1619,6 +2002,8 @@ ${categoryInstructions}`;
       engagementType?: EngagementType;
       consultingBrief?: Partial<ConsultingBrief> | null;
       jobDescription?: Partial<JobDescriptionProfile> | null;
+      datasetEntries?: unknown[];
+      strictReground?: boolean;
     };
 
     if (!question || !question.trim()) {
@@ -1665,6 +2050,12 @@ ${categoryInstructions}`;
       const jdBlock = !isConsulting
         ? buildJobDescriptionContextBlock(jobDescription, { compact: true })
         : '';
+      const datasetRetrieval = await retrieveDatasetContextForPrompt({
+        question,
+        categoryHint: resolvedCategory,
+        rawDatasetEntries: datasetEntries,
+        topK: 4,
+      });
       const recentContext =
         conversationContext.length > 0
           ? `\nRecent context:\n${conversationContext.slice(-3).join('\n')}`
@@ -1677,7 +2068,7 @@ ${categoryInstructions}`;
         resolvedCategory === 'technical'
           ? `Optionally include "codeSnippet": { "language": "typescript|python", "code": "...concise <14 lines...", "complexity": "Time: O(...) · Space: O(...)" } ONLY if code/syntax clarifies the answer.`
           : resolvedCategory === 'behavioral'
-          ? `Include "starBreakdown": { "situation": "...", "task": "...", "action": "...", "result": "..." } referencing the candidate resume.`
+          ? `Include "starBreakdown": { "situation": "...", "task": "...", "action": "...", "result": "..." } referencing the candidate resume or retrieved STAR stories.`
           : resolvedCategory === 'system_design'
           ? `Include "architectureDiagram": { "title": "...", "nodes": [{ "id": "n1", "label": "...", "tier": "client|edge|service|async|data", "detail": "short" }], "edges": [{ "from": "n1", "to": "n2", "label": "short" }] } with 5 nodes and 4-5 edges.`
           : 'Do NOT include codeSnippet, starBreakdown, or architectureDiagram unless essential—just concise keyBullets and coachingTips.';
@@ -1687,9 +2078,9 @@ ${categoryInstructions}`;
 Category: ${resolvedCategory}
 Engagement Mode: ${isConsulting ? 'Consulting / Expert Advisory Call' : 'Job Interview'}
 ${isConsulting ? 'Consultant Background (Portfolio & GitHub)' : 'Candidate Context (Resume, GitHub & Portfolio)'}:
-${resumeBlock}${consultingBlock ? `\n\nActive Consulting Call Brief:\n${consultingBlock}` : ''}${
-        jdBlock ? `\n\nTarget Job Description:\n${jdBlock}` : ''
-      }${recentContext}
+${resumeBlock}${datasetRetrieval.promptBlock ? `\n\n${datasetRetrieval.promptBlock}` : ''}${
+        consultingBlock ? `\n\nActive Consulting Call Brief:\n${consultingBlock}` : ''
+      }${jdBlock ? `\n\nTarget Job Description:\n${jdBlock}` : ''}${recentContext}
 
 Output format (follow strictly in ONE response):
 1. First, write ONLY the natural first-person spoken ${
@@ -1697,7 +2088,9 @@ Output format (follow strictly in ONE response):
       } to read aloud immediately on a teleprompter. Start directly with the answer—no preamble, no headings, no markdown, no bullets. ${
         isConsulting
           ? 'Ground trade-offs in public facts and experience without disclosing confidential client/employer details.'
-          : "Cite matching projects/skills from Candidate Context and align framing with Target Job Description when relevant without fabricating experience."
+          : strictReground
+          ? 'CRITICAL RE-GROUNDING PASS: Rely strictly on the PERSONAL GROUND TRUTH DATASET entries and exact Pinned Facts above—cite the real project/company and verified metrics directly without adding unverified claims.'
+          : 'When PERSONAL GROUND TRUTH DATASET entries match, weave those exact projects, metrics, and Pinned Facts into your spoken opener naturally without fabricating unstated employers or numbers.'
       }
 2. Immediately on a new line after the spoken answer, print the exact delimiter:
 ${META_MARKER}
@@ -1708,7 +2101,7 @@ ${META_MARKER}
 
       const systemPrompt = isConsulting
         ? 'You are Kestrel, an ultra-low-latency live consulting teleprompter. Emit spoken prose first, then <<<META>>> JSON.'
-        : 'You are Kestrel, an ultra-low-latency live interview teleprompter. Emit clean spoken first-person prose first, then <<<META>>> JSON.';
+        : 'You are Kestrel, an ultra-low-latency live interview teleprompter. Emit clean spoken first-person prose grounded in user facts first, then <<<META>>> JSON.';
 
       const fallbackProviders = getConfiguredFallbackProviders();
       const hasExternalFallback = fallbackProviders.length > 0;
@@ -1909,6 +2302,7 @@ ${META_MARKER}
         question,
         category: resolvedCategory,
         spokenAnswer: cleanSpoken,
+        citations: datasetRetrieval.citations,
         modelUsed: finalModelUsed,
         deepThinking,
       });
@@ -1923,7 +2317,11 @@ ${META_MARKER}
           question,
           category: resolvedCategory,
           spokenAnswer: cleanSpoken,
+          ...(datasetRetrieval.citations.length > 0
+            ? { citations: datasetRetrieval.citations }
+            : {}),
         },
+        citations: datasetRetrieval.citations,
         modelUsed: finalModelUsed,
         deepThinking,
       });
@@ -1938,6 +2336,83 @@ ${META_MARKER}
       if (!res.writableEnded) res.end();
     } finally {
       clearInterval(pingTimer);
+    }
+  });
+
+  // 3c. Calibrated Async Rubric Audit via gemini-decision-1 (v1beta, zero output tokens)
+  app.post('/api/interview/audit', async (req, res) => {
+    try {
+      const {
+        question,
+        category = 'technical',
+        spokenAnswer,
+        resumeSummary = '',
+        matchedEntries = [],
+        citations = [],
+      } = req.body as {
+        question?: string;
+        category?: QuestionCategory;
+        spokenAnswer?: string;
+        resumeSummary?: string;
+        matchedEntries?: unknown[];
+        citations?: DatasetCitation[];
+      };
+
+      if (!question?.trim() || !spokenAnswer?.trim()) {
+        res.status(400).json({ error: 'Question and spokenAnswer are required for rubric auditing.' });
+        return;
+      }
+
+      if (!hasGeminiKey()) {
+        res.status(503).json({
+          error: 'GEMINI_API_KEY is required for calibrated Gemini Decision-1 rubric auditing.',
+        });
+        return;
+      }
+
+      const safeMatched = Array.isArray(matchedEntries)
+        ? matchedEntries
+            .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+            .slice(0, 5)
+            .map((item) => sanitizeDatasetEntry(item))
+        : [];
+
+      const decisionsAi = getAiClient('v1beta');
+      const result = await decisionsAi.decisions.create({
+        model: 'gemini-decision-1',
+        input: buildRubricAuditInput({
+          question: question.trim(),
+          category,
+          spokenAnswer: spokenAnswer.trim(),
+          resumeSummary: safeTrimmedString(resumeSummary).slice(0, 1200),
+          matchedEntries: safeMatched,
+          citations: Array.isArray(citations) ? citations.slice(0, 5) : [],
+        }),
+        questions: RUBRIC_QUESTIONS,
+      });
+
+      if (!result.answers) {
+        res.status(422).json({
+          error: 'Rubric audit produced no calibrated answers (input may have been blocked).',
+          promptFeedback: result.prompt_feedback || null,
+        });
+        return;
+      }
+
+      const audit = buildRubricAuditResultFromDecisions({
+        answers: result.answers as unknown as RawDecisionAnswersMap,
+        spokenAnswer: spokenAnswer.trim(),
+        matchedEntries: safeMatched,
+        modelUsed: 'gemini-decision-1',
+      });
+
+      res.json({
+        audit,
+        totalOutputTokens: result.usage?.total_output_tokens ?? 0,
+      });
+    } catch (err) {
+      const { status, message } = formatGeminiError(err);
+      res.status(status).json({ error: message });
     }
   });
 
@@ -2039,6 +2514,7 @@ ${META_MARKER}
         engagementType = 'interview',
         consultingBrief = null,
         jobDescription = null,
+        datasetEntries = [],
       } = req.body as {
         history?: Array<{ role: 'user' | 'assistant'; text: string }>;
         message?: string;
@@ -2047,6 +2523,7 @@ ${META_MARKER}
         engagementType?: EngagementType;
         consultingBrief?: Partial<ConsultingBrief> | null;
         jobDescription?: Partial<JobDescriptionProfile> | null;
+        datasetEntries?: unknown[];
       };
 
       if (!message || !message.trim()) {
@@ -2060,6 +2537,11 @@ ${META_MARKER}
       const resumeBlock = buildResumeContextBlock(resume);
       const consultingBlock = isConsulting ? buildConsultingContextBlock(consultingBrief) : '';
       const jdBlock = !isConsulting ? buildJobDescriptionContextBlock(jobDescription) : '';
+      const datasetRetrieval = await retrieveDatasetContextForPrompt({
+        question: message,
+        rawDatasetEntries: datasetEntries,
+        topK: 3,
+      });
 
       const chatHistory = history.slice(-14).map((m) => ({
         role: m.role === 'assistant' ? 'model' : 'user',
@@ -2075,13 +2557,13 @@ ${META_MARKER}
 
       const systemInstruction = isConsulting
         ? `You are Kestrel, an elite technical consulting & expert-network advisor grounded in the consultant's profile and active call brief.\n\nConsultant Profile:\n${resumeBlock}${
-            consultingBlock ? `\n\nActive Call Brief:\n${consultingBlock}` : ''
-          }\n\nProvide crisp, high-signal advisory preparation: rate calibration, client outreach replies, vendor/market comparisons, architecture trade-offs, and non-confidentiality boundaries.`
-        : `You are Kestrel, an elite personal interview coach grounded in the candidate's resume${
-            jdBlock ? ' and target job description' : ''
+            datasetRetrieval.promptBlock ? `\n\n${datasetRetrieval.promptBlock}` : ''
+          }${consultingBlock ? `\n\nActive Call Brief:\n${consultingBlock}` : ''}\n\nProvide crisp, high-signal advisory preparation: rate calibration, client outreach replies, vendor/market comparisons, architecture trade-offs, and non-confidentiality boundaries.`
+        : `You are Kestrel, an elite personal interview coach grounded in the candidate's resume, personal Q&A/STAR dataset${
+            jdBlock ? ', and target job description' : ''
           }.\n\n${resumeBlock}${
-            jdBlock ? `\n\nTarget Job Description:\n${jdBlock}` : ''
-          }\n\nProvide clear, tactical, high-signal advice for technical coding, behavioral STAR framing, and system design trade-offs aligned with the target role. Keep formatting crisp with concrete code or numbered steps when useful.`;
+            datasetRetrieval.promptBlock ? `\n\n${datasetRetrieval.promptBlock}` : ''
+          }${jdBlock ? `\n\nTarget Job Description:\n${jdBlock}` : ''}\n\nProvide clear, tactical, high-signal advice for technical coding, behavioral STAR framing, and system design trade-offs aligned with the target role. Keep formatting crisp with concrete code or numbered steps when useful.`;
 
       const hasExternalFallback = getConfiguredFallbackProviders().length > 0;
       const { text: replyText, modelUsed } = await runTextWithGeminiOrFallback({
@@ -2140,9 +2622,26 @@ ${META_MARKER}
   // WebSocket Bridges for Live API (gemini-3.8-live & gemini-3.5-transcribe-live)
   const wss = new WebSocketServer({ noServer: true });
 
-  server.on('upgrade', (request, socket, head) => {
+  server.on('upgrade', async (request, socket, head) => {
     const reqUrl = request.url || '';
     if (reqUrl.startsWith('/ws/live') || reqUrl.startsWith('/ws/transcribe')) {
+      const adminAuth = getAdminAuthInstance();
+      if (adminAuth) {
+        try {
+          const parsedUrl = new URL(reqUrl, 'http://localhost');
+          const token = parsedUrl.searchParams.get('token') || '';
+          if (!token) {
+            socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+            socket.destroy();
+            return;
+          }
+          await adminAuth.verifyIdToken(token);
+        } catch {
+          socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+      }
       wss.handleUpgrade(request, socket, head, (ws) => {
         wss.emit('connection', ws, request);
       });

@@ -1,4 +1,11 @@
-import type { CoachingAnswer, JobDescriptionProfile, ResumeProfile, SavedSession } from '../types';
+import type {
+  CoachingAnswer,
+  JobDescriptionProfile,
+  PersonalDatasetEntry,
+  ResumeProfile,
+  SavedSession,
+} from '../types';
+import { retrieveTopDatasetEntries } from './hybridRetrieval';
 import { inferQuestionCategory, similarityRatio } from './questionDetector';
 
 export function filterSessions(sessions: SavedSession[], query: string): SavedSession[] {
@@ -86,8 +93,61 @@ export function buildOfflineCoachingAnswer(
   question: string,
   savedSessions: SavedSession[],
   resume: ResumeProfile | null,
-  jobDescription?: JobDescriptionProfile | null
+  jobDescription?: JobDescriptionProfile | null,
+  datasetEntries?: PersonalDatasetEntry[]
 ): CoachingAnswer {
+  const category = inferQuestionCategory(question);
+
+  // 0. Check user's Personal Dataset (Q&A pairs & STAR Story Bank) first
+  if (datasetEntries && datasetEntries.length > 0) {
+    const matches = retrieveTopDatasetEntries({
+      query: question,
+      categoryHint: category,
+      entries: datasetEntries,
+      topK: 3,
+      minScore: 0.35,
+    });
+    if (matches.length > 0) {
+      const top = matches[0].entry;
+      const citations = matches.map((m) => m.citation);
+      const spoken =
+        top.answer.trim() ||
+        [top.situation, top.task, top.action, top.result].filter(Boolean).join(' ');
+      const bullets = [
+        ...top.pinnedFacts.slice(0, 3),
+        ...(top.tags.length > 0 ? [`Key stack: ${top.tags.slice(0, 4).join(', ')}`] : []),
+      ].slice(0, 4);
+      return {
+        id: `offline-${Date.now()}`,
+        timestamp: Date.now(),
+        question,
+        category: top.category || category,
+        spokenAnswer: spoken,
+        keyBullets:
+          bullets.length > 0
+            ? bullets
+            : ['Grounded directly in your saved personal story vault'],
+        ...(top.entryType === 'star'
+          ? {
+              starBreakdown: {
+                situation: top.situation || top.title,
+                task: top.task || 'Deliver reliable impact under constraints.',
+                action: top.action || spoken,
+                result: top.result || top.pinnedFacts[0] || 'Measurable outcome delivered.',
+              },
+            }
+          : {}),
+        citations,
+        coachingTips: [
+          `Grounded offline from your personal dataset: "${top.title}".`,
+        ],
+        modelUsed: 'Personal Dataset (Offline)',
+        deepThinking: false,
+        source: 'offline',
+      };
+    }
+  }
+
   // 1. Search saved local vault answers for a strong prior match
   let bestAnswer: CoachingAnswer | null = null;
   let bestScore = 0;
@@ -114,7 +174,6 @@ export function buildOfflineCoachingAnswer(
   }
 
   // 2. Ground answer in local resume + target JD + category framework
-  const category = inferQuestionCategory(question);
   const roleLabel = jobDescription?.jobTitle || resume?.targetRole || 'Senior Engineer';
   const targetCompany = jobDescription?.companyName ? ` for ${jobDescription.companyName}` : '';
   const topProject = resume?.projects?.[0];
