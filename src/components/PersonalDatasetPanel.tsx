@@ -16,11 +16,14 @@ import type {
   DatasetEntryType,
   PersonalDatasetEntry,
   QuestionCategory,
+  ResumeProfile,
 } from '../types';
 import {
+  buildPersonalDatasetEntriesFromResume,
   computeEntryReadiness,
   exportDatasetToCsv,
   exportDatasetToJson,
+  isSampleDatasetEntry,
   makeSafeEntryId,
   parseDatasetImport,
   SAMPLE_DATASET_ENTRIES,
@@ -31,6 +34,7 @@ import { getAuthHeaders } from '../firebase';
 
 interface PersonalDatasetPanelProps {
   entries: PersonalDatasetEntry[];
+  resume?: ResumeProfile | null;
   onSaveEntry: (entry: PersonalDatasetEntry) => Promise<void> | void;
   onSaveBatch: (entries: PersonalDatasetEntry[]) => Promise<void> | void;
   onDeleteEntry: (id: string) => Promise<void> | void;
@@ -41,6 +45,7 @@ type StudioSubView = 'library' | 'import' | 'simulator';
 
 export const PersonalDatasetPanel: React.FC<PersonalDatasetPanelProps> = ({
   entries,
+  resume,
   onSaveEntry,
   onSaveBatch,
   onDeleteEntry,
@@ -93,6 +98,18 @@ export const PersonalDatasetPanel: React.FC<PersonalDatasetPanelProps> = ({
     const readyCount = entries.filter((e) => computeEntryReadiness(e).ready).length;
     return { total: entries.length, qaCount, starCount, indexedCount, readyCount };
   }, [entries]);
+
+  const sampleEntries = useMemo(
+    () => entries.filter((e) => isSampleDatasetEntry(e)),
+    [entries]
+  );
+
+  const hasRealResume = Boolean(
+    resume &&
+      (resume.summary?.trim() ||
+        resume.projects.length > 0 ||
+        (resume.fullName && resume.fullName.trim().toLowerCase() !== 'candidate'))
+  );
 
   const filteredEntries = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -305,6 +322,55 @@ export const PersonalDatasetPanel: React.FC<PersonalDatasetPanelProps> = ({
     }
   };
 
+  const handleRemoveSampleEntries = async () => {
+    if (sampleEntries.length === 0) return;
+    setError(null);
+    setNotice(null);
+    setIsIndexing(true);
+    try {
+      for (const sample of sampleEntries) {
+        await onDeleteEntry(sample.id);
+      }
+      setNotice(
+        `Removed ${sampleEntries.length} demo sample ${
+          sampleEntries.length === 1 ? 'entry' : 'entries'
+        } so answers stay strictly grounded in your profile.`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to remove demo sample entries.');
+    } finally {
+      setIsIndexing(false);
+    }
+  };
+
+  const handleGenerateFromResume = async () => {
+    if (!resume || !hasRealResume) {
+      setError('Upload or import your Resume & Projects first so entries reflect your real background.');
+      return;
+    }
+    setError(null);
+    setNotice(null);
+    setIsIndexing(true);
+    try {
+      const generated = buildPersonalDatasetEntriesFromResume(resume);
+      if (generated.length === 0) {
+        throw new Error('Add a summary, skills, or projects in Resume & Profile first.');
+      }
+      const enriched = await embedBatchIfOnline(generated);
+      await onSaveBatch(enriched);
+      setNotice(
+        `Generated ${enriched.length} verified Q&A and STAR entries from your ${
+          resume.targetRole || 'Resume'
+        } profile.`
+      );
+      setSubView('library');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to generate entries from resume.');
+    } finally {
+      setIsIndexing(false);
+    }
+  };
+
   const handleParsePreview = () => {
     setError(null);
     const parsed = parseDatasetImport(importText);
@@ -415,6 +481,24 @@ export const PersonalDatasetPanel: React.FC<PersonalDatasetPanelProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => void handleGenerateFromResume()}
+              disabled={isIndexing || !hasRealResume}
+              title={
+                hasRealResume
+                  ? 'Create verified intro Q&A and project STAR stories from your Resume & Portfolio'
+                  : 'Upload or import your Resume / GitHub / Portfolio first'
+              }
+              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3.5 py-1.5 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20 disabled:opacity-40"
+            >
+              {isIndexing ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Sparkles className="h-3.5 w-3.5" />
+              )}
+              Generate from My Resume
+            </button>
             <button
               type="button"
               onClick={() => openEditorForNew('qa')}
@@ -574,6 +658,51 @@ export const PersonalDatasetPanel: React.FC<PersonalDatasetPanelProps> = ({
           >
             Dismiss
           </button>
+        </div>
+      )}
+
+      {sampleEntries.length > 0 && (
+        <div
+          role="status"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-500/40 bg-amber-950/25 px-4 py-3 text-xs text-amber-200"
+        >
+          <div className="flex items-start gap-2.5">
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+            <div className="space-y-0.5">
+              <p className="font-medium text-amber-100">
+                {sampleEntries.length} built-in demo sample{' '}
+                {sampleEntries.length === 1 ? 'entry' : 'entries'} detected (Horizon Cloud /
+                Meridian Pay)
+              </p>
+              <p className="text-[11px] text-amber-200/80">
+                {hasRealResume
+                  ? 'Kestrel automatically skips demo samples during live answers while your resume is loaded. Remove them permanently for a clean vault.'
+                  : 'Remove demo samples or generate real entries from your resume so answers never reference fictional employers.'}
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {hasRealResume && (
+              <button
+                type="button"
+                onClick={() => void handleGenerateFromResume()}
+                disabled={isIndexing}
+                className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1 text-xs font-medium text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-50"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                Generate from My Resume
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => void handleRemoveSampleEntries()}
+              disabled={isIndexing}
+              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-amber-400/50 bg-amber-500/20 px-3 py-1 text-xs font-semibold text-amber-100 hover:bg-amber-500/30 disabled:opacity-50"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              Remove Demo Samples
+            </button>
+          </div>
         </div>
       )}
 
@@ -856,6 +985,17 @@ export const PersonalDatasetPanel: React.FC<PersonalDatasetPanelProps> = ({
                 sheet. Kestrel indexes each entry privately for your account.
               </p>
               <div className="flex flex-wrap items-center justify-center gap-2 pt-2">
+                {hasRealResume && (
+                  <button
+                    type="button"
+                    onClick={() => void handleGenerateFromResume()}
+                    disabled={isIndexing}
+                    className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-emerald-500 px-4 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-50"
+                  >
+                    <Sparkles className="h-3.5 w-3.5" />
+                    Generate from My Resume
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => openEditorForNew('star')}
@@ -894,6 +1034,7 @@ export const PersonalDatasetPanel: React.FC<PersonalDatasetPanelProps> = ({
                 <tbody className="divide-y divide-slate-800/80">
                   {filteredEntries.map((entry) => {
                     const readiness = computeEntryReadiness(entry);
+                    const isSample = isSampleDatasetEntry(entry);
                     return (
                       <tr
                         key={entry.id}
@@ -903,11 +1044,25 @@ export const PersonalDatasetPanel: React.FC<PersonalDatasetPanelProps> = ({
                           {entry.entryType.toUpperCase()}
                         </td>
                         <td className="py-2.5 px-3 align-top max-w-md">
-                          <p className="font-medium text-white truncate">{entry.title}</p>
+                          <p className="font-medium text-white truncate">
+                            {entry.title}
+                            {isSample && (
+                              <span className="ml-2 font-mono text-[10px] uppercase tracking-wider text-amber-400">
+                                [Demo Sample]
+                              </span>
+                            )}
+                          </p>
                           <p className="mt-0.5 text-[11px] text-slate-400 truncate">
                             {[
                               entry.companyOrProject,
-                              entry.pinnedFacts.slice(0, 2).join(' · '),
+                              entry.pinnedFacts
+                                .filter(
+                                  (f) =>
+                                    f.trim().toLowerCase() !==
+                                    entry.companyOrProject.trim().toLowerCase()
+                                )
+                                .slice(0, 2)
+                                .join(' · '),
                             ]
                               .filter(Boolean)
                               .join(' · ') || entry.question}

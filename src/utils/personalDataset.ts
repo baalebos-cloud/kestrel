@@ -590,3 +590,155 @@ export const SAMPLE_DATASET_ENTRIES: PersonalDatasetEntry[] = [
     priorityWeight: 1.3,
   }),
 ];
+
+/**
+ * Identifies built-in demo sample entries (Horizon Cloud / Meridian Pay) so live
+ * retrieval never blends fictional demo employers into a real candidate's resume.
+ */
+export function isSampleDatasetEntry(entry: Partial<PersonalDatasetEntry>): boolean {
+  const id = safeTrimmedString(entry.id).toLowerCase();
+  if (id.startsWith('sample-')) return true;
+  const company = safeTrimmedString(entry.companyOrProject).toLowerCase();
+  const title = safeTrimmedString(entry.title).toLowerCase();
+  if (
+    company === 'horizon cloud' &&
+    (title.includes('telemetry pipeline') || title.includes('420ms'))
+  ) {
+    return true;
+  }
+  if (
+    company === 'meridian pay' &&
+    (title.includes('idempotent payment orchestration') || title.includes('double-charge'))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function truncateAtWord(text: string, maxLen = 110): string {
+  const clean = safeTrimmedString(text);
+  if (clean.length <= maxLen) return clean;
+  const slice = clean.slice(0, maxLen);
+  const lastSpace = slice.lastIndexOf(' ');
+  return `${(lastSpace > 24 ? slice.slice(0, lastSpace) : slice).trim()}...`;
+}
+
+/**
+ * Generates real, grounded Q&A and STAR entries directly from the candidate's
+ * uploaded Resume / GitHub / Portfolio profile without inventing employers or metrics.
+ */
+export function buildPersonalDatasetEntriesFromResume(
+  resume: {
+    fullName?: string;
+    targetRole?: string;
+    yearsExperience?: string;
+    summary?: string;
+    coreSkills?: string[];
+    projects?: Array<{ name: string; impact?: string; techStack?: string[] }>;
+  } | null | undefined
+): PersonalDatasetEntry[] {
+  if (!resume) return [];
+  const entries: PersonalDatasetEntry[] = [];
+  const fullName = safeTrimmedString(resume.fullName);
+  const role = safeTrimmedString(resume.targetRole) || 'Software Engineer';
+  const summary = safeTrimmedString(resume.summary);
+  const skills = normalizeStringList(resume.coreSkills, 12);
+  const projects = Array.isArray(resume.projects) ? resume.projects : [];
+
+  if (summary || skills.length > 0) {
+    const projectNames = projects
+      .map((p) => safeTrimmedString(p.name))
+      .filter(Boolean)
+      .slice(0, 3);
+    const introParts = [
+      fullName && fullName.toLowerCase() !== 'candidate'
+        ? `I'm ${fullName}, a ${role}`
+        : `I'm a ${role}`,
+      resume.yearsExperience ? `with ${safeTrimmedString(resume.yearsExperience)} of experience` : '',
+      skills.length ? `specializing in ${skills.slice(0, 6).join(', ')}.` : '.',
+    ]
+      .filter(Boolean)
+      .join(' ')
+      .replace(/\s+\./g, '.');
+
+    const body = [
+      introParts,
+      summary,
+      projectNames.length
+        ? `Key projects in my background include ${projectNames.join(', ')}.`
+        : '',
+    ]
+      .filter(Boolean)
+      .join(' ');
+
+    const companyLabel = fullName && fullName.toLowerCase() !== 'candidate' ? fullName : role;
+    entries.push(
+      sanitizeDatasetEntry({
+        id: 'resume-qa-intro',
+        entryType: 'qa',
+        category: 'behavioral',
+        title: `Background Pitch — ${role}`,
+        companyOrProject: companyLabel,
+        question: 'Tell me about yourself and walk me through your background.',
+        answer: body,
+        pinnedFacts: [role, ...skills.slice(0, 3), ...projectNames.slice(0, 2)].filter(
+          (f) => Boolean(f) && f.toLowerCase() !== companyLabel.toLowerCase()
+        ),
+        tags: normalizeStringList([role, ...skills.slice(0, 6)], 8),
+        triggerPrompts: [
+          'Tell me about yourself',
+          'Walk me through your background',
+          'Introduce yourself',
+          'What is your experience?',
+        ],
+        priorityWeight: 1.5,
+      })
+    );
+  }
+
+  const seenProjects = new Set<string>();
+  let projIdx = 0;
+  for (const proj of projects) {
+    if (seenProjects.size >= 5) break;
+    const name = safeTrimmedString(proj.name);
+    const impact = safeTrimmedString(proj.impact);
+    if (!name || !impact) continue;
+    const normName = name.toLowerCase();
+    if (seenProjects.has(normName)) continue;
+    seenProjects.add(normName);
+
+    const slug = normName.replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 48);
+    const entryId = `resume-star-${slug || ++projIdx}`;
+    const stack = normalizeStringList(proj.techStack, 8);
+    const mergedTags = normalizeStringList([...stack, ...skills.slice(0, 3)], 8);
+
+    entries.push(
+      sanitizeDatasetEntry({
+        id: entryId,
+        entryType: 'star',
+        category: 'behavioral',
+        title: `Project Walkthrough — ${name}`,
+        companyOrProject: name,
+        question: `Tell me about ${name} and your engineering impact on it.`,
+        situation: `While working on ${name}${stack.length ? ` using ${stack.join(', ')}` : ''}, we needed reliable production architecture and execution.`,
+        task: `My role as ${role} was to design, build, and deliver ${name}.`,
+        action: `Using ${stack.length ? stack.join(', ') : skills.slice(0, 4).join(', ') || 'my core engineering stack'}, I implemented the core workflow: ${impact}`,
+        result: impact,
+        answer: `On ${name}, ${impact}${stack.length ? ` It was built with ${stack.join(', ')}.` : ''}`,
+        pinnedFacts: [truncateAtWord(impact, 110), ...stack.slice(0, 3)].filter(
+          (f) => Boolean(f) && f.toLowerCase() !== normName
+        ),
+        tags: mergedTags,
+        triggerPrompts: [
+          `Tell me about ${name}`,
+          'Describe a project you built and are proud of',
+          'Walk me through your recent technical work',
+        ],
+        priorityWeight: 1.35,
+      })
+    );
+  }
+
+  return entries;
+}
+

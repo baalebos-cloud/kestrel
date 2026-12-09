@@ -53,12 +53,12 @@ export const RUBRIC_QUESTIONS = {
   grounding_passed: {
     type: 'noul' as const,
     instructions:
-      'Does `spokenAnswer` stay faithful to `candidateGroundTruth` without inventing unstated employers, fake project titles, or contradictory metrics?',
+      'Does `spokenAnswer` stay faithful to `candidateGroundTruth` (candidate profile + retrieved dataset entries) without inventing unstated job titles, unstated employers, fake project titles, or contradictory metrics?',
     criteria: {
       true_description:
-        'All claimed personal projects, companies, and metrics match `candidateGroundTruth`, or the answer stays purely conceptual without fabricating personal history.',
+        'All claimed job titles, employers, personal projects, and metrics match `candidateGroundTruth`, or the answer stays purely conceptual without fabricating personal history.',
       false_description:
-        'Invents employers, projects, numbers, or claims that contradict `candidateGroundTruth`.',
+        'Invents employers, contradicts the candidate Target Role, fabricates project names/numbers, or blends unrelated sample companies not in `candidateGroundTruth`.',
     },
   },
   grounding_score: {
@@ -107,11 +107,19 @@ export const RUBRIC_QUESTIONS = {
   },
 };
 
+export interface RubricCandidateProfileContext {
+  fullName?: string;
+  targetRole?: string;
+  coreSkills?: string[];
+  projectNames?: string[];
+}
+
 export function buildRubricAuditInput(params: {
   question: string;
   category: QuestionCategory;
   spokenAnswer: string;
   resumeSummary?: string;
+  candidateProfile?: RubricCandidateProfileContext;
   matchedEntries?: PersonalDatasetEntry[];
   citations?: DatasetCitation[];
 }): Array<{ type: 'text'; text: string }> {
@@ -146,6 +154,7 @@ export function buildRubricAuditInput(params: {
       type: 'text',
       text: JSON.stringify({
         candidateGroundTruth: {
+          ...(params.candidateProfile ? { candidateProfile: params.candidateProfile } : {}),
           resumeSummary: params.resumeSummary || '',
           retrievedDatasetEntries: groundTruthEntries,
           citationsUsed: params.citations || [],

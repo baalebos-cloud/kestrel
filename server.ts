@@ -35,6 +35,7 @@ import {
 } from './src/utils/profileSanitizer.ts';
 import {
   buildEntrySearchableText,
+  isSampleDatasetEntry,
   sanitizeDatasetEntry,
 } from './src/utils/personalDataset.ts';
 import {
@@ -190,6 +191,7 @@ async function retrieveDatasetContextForPrompt(opts: {
   question: string;
   categoryHint?: QuestionCategory;
   rawDatasetEntries?: unknown[];
+  hasCandidateResume?: boolean;
   topK?: number;
 }): Promise<{
   matches: RetrievedDatasetMatch[];
@@ -200,13 +202,22 @@ async function retrieveDatasetContextForPrompt(opts: {
   if (rawList.length === 0) {
     return { matches: [], citations: [], promptBlock: '' };
   }
-  const safeEntries = rawList
+  const allEntries = rawList
     .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
     .map((item) => sanitizeDatasetEntry(item));
+
+  const nonSampleEntries = allEntries.filter((e) => !isSampleDatasetEntry(e));
+  const safeEntries =
+    opts.hasCandidateResume || nonSampleEntries.length > 0 ? nonSampleEntries : allEntries;
 
   if (safeEntries.length === 0) {
     return { matches: [], citations: [], promptBlock: '' };
   }
+
+  const isIntroPrompt =
+    /\b(tell me (?:more )?about yourself|introduce yourself|walk me through your (?:background|resume|experience)|your background)\b/i.test(
+      opts.question
+    );
 
   const queryEmbedding = await embedQueryFastForRetrieval(opts.question, safeEntries);
   const matches = retrieveTopDatasetEntries({
@@ -215,7 +226,7 @@ async function retrieveDatasetContextForPrompt(opts: {
     categoryHint: opts.categoryHint,
     entries: safeEntries,
     topK: opts.topK ?? 4,
-    minScore: 0.14,
+    minScore: isIntroPrompt ? 0.28 : 0.22,
   });
 
   return {
@@ -390,11 +401,11 @@ function buildResumeContextBlock(
   options: { compact?: boolean } = {}
 ): string {
   if (!resume) {
-    return 'No candidate resume uploaded yet. Provide crisp, senior-level general engineering examples.';
+    return 'No candidate resume uploaded yet. Provide crisp, senior-level conceptual engineering examples without inventing fake employers or project names.';
   }
   const compact = Boolean(options.compact);
-  const safeProjects = normalizeResumeProjects(resume.projects, compact ? 5 : 8);
-  const safeSkills = normalizeStringList(resume.coreSkills, compact ? 14 : 24);
+  const safeProjects = normalizeResumeProjects(resume.projects, compact ? 8 : 12);
+  const safeSkills = normalizeStringList(resume.coreSkills, compact ? 18 : 24);
   const safeSummary = safeTrimmedString(resume.summary);
   const safeRawText = safeTrimmedString(resume.rawText);
   const projectLines = safeProjects
@@ -412,13 +423,16 @@ function buildResumeContextBlock(
   return [
     `Candidate: ${safeTrimmedString(resume.fullName) || 'Candidate'}`,
     `Target Role: ${safeTrimmedString(resume.targetRole) || 'Software Engineer'}`,
-    !compact && resume.githubUrl ? `GitHub: ${safeTrimmedString(resume.githubUrl)}` : '',
-    !compact && resume.portfolioUrl ? `Portfolio: ${safeTrimmedString(resume.portfolioUrl)}` : '',
+    resume.githubUrl ? `GitHub: ${safeTrimmedString(resume.githubUrl)}` : '',
+    resume.portfolioUrl ? `Portfolio: ${safeTrimmedString(resume.portfolioUrl)}` : '',
     safeSummary ? `Summary: ${safeSummary}` : '',
     safeSkills.length ? `Core Skills: ${safeSkills.join(', ')}` : '',
     projectLines ? `Key Projects & Repositories:\n${projectLines}` : '',
-    safeRawText && (!compact || !hasStructured)
-      ? `Resume & Portfolio Excerpt:\n${safeRawText.slice(0, compact ? 1200 : 5000)}`
+    safeRawText
+      ? `Resume & Portfolio Excerpt:\n${safeRawText.slice(
+          0,
+          compact ? (hasStructured ? 900 : 1800) : 5000
+        )}`
       : '',
   ]
     .filter(Boolean)
@@ -1841,6 +1855,12 @@ function safeParseJsonServer<T>(raw: string | undefined, fallback: T): T {
       }
 
       const resolvedCategory = resolveCoachingCategory(mode, question, engagementType);
+      const hasCandidateResume = Boolean(
+        resume &&
+          (Boolean(normalizeResumeProjects(resume.projects, 1).length) ||
+            Boolean(safeTrimmedString(resume.summary)) ||
+            Boolean(safeTrimmedString(resume.rawText)))
+      );
       const resumeBlock = buildResumeContextBlock(resume, { compact: true });
       const consultingBlock =
         engagementType === 'consulting'
@@ -1854,6 +1874,7 @@ function safeParseJsonServer<T>(raw: string | undefined, fallback: T): T {
         question,
         categoryHint: resolvedCategory,
         rawDatasetEntries: datasetEntries,
+        hasCandidateResume,
         topK: 4,
       });
       const recentContext =
@@ -1883,7 +1904,7 @@ ${resumeBlock}${datasetRetrieval.promptBlock ? `\n\n${datasetRetrieval.promptBlo
 ${
   isConsulting
     ? 'Speak as a confident, independent senior technical consultant advising a client/investor peer-to-peer. Provide objective market, pricing, latency/TCO, and architectural trade-offs strictly from public facts and general engineering experience without disclosing any confidential employer/client data.'
-    : "If personal Q&A or STAR stories match in PERSONAL GROUND TRUTH DATASET, prioritize them and preserve exact metrics and project titles verbatim. Otherwise, provide an accurate, senior-level technical answer without fabricating fake personal experience. Tailor terminology to Target Job Description when provided."
+    : 'STRICT FACTUAL GROUNDING: Claim ONLY job titles, employers, companies, products, technologies, and metrics explicitly present in Candidate Resume & Imported Links Context or PERSONAL GROUND TRUTH DATASET. Never invent job titles (for example, do not claim "AI Engineer" if Target Role is "Cloud Engineer"), never invent employers or fake percentage metrics, and for background/intro questions anchor directly on the Candidate Summary, Target Role, Core Skills, and Key Projects. Tailor terminology to Target Job Description when provided.'
 }
 
 Return a single compact JSON object with keys:
@@ -2042,6 +2063,12 @@ ${categoryInstructions}`;
 
     try {
       const isConsulting = engagementType === 'consulting';
+      const hasCandidateResume = Boolean(
+        resume &&
+          (Boolean(normalizeResumeProjects(resume.projects, 1).length) ||
+            Boolean(safeTrimmedString(resume.summary)) ||
+            Boolean(safeTrimmedString(resume.rawText)))
+      );
       const resolvedCategory = resolveCoachingCategory(mode, question, engagementType);
       const resumeBlock = buildResumeContextBlock(resume, { compact: true });
       const consultingBlock = isConsulting
@@ -2054,6 +2081,7 @@ ${categoryInstructions}`;
         question,
         categoryHint: resolvedCategory,
         rawDatasetEntries: datasetEntries,
+        hasCandidateResume,
         topK: 4,
       });
       const recentContext =
@@ -2089,8 +2117,8 @@ Output format (follow strictly in ONE response):
         isConsulting
           ? 'Ground trade-offs in public facts and experience without disclosing confidential client/employer details.'
           : strictReground
-          ? 'CRITICAL RE-GROUNDING PASS: Rely strictly on the PERSONAL GROUND TRUTH DATASET entries and exact Pinned Facts above—cite the real project/company and verified metrics directly without adding unverified claims.'
-          : 'When PERSONAL GROUND TRUTH DATASET entries match, weave those exact projects, metrics, and Pinned Facts into your spoken opener naturally without fabricating unstated employers or numbers.'
+          ? 'CRITICAL RE-GROUNDING PASS: Rely strictly on Candidate Context and PERSONAL GROUND TRUTH DATASET entries—use the exact Target Role, project names, and verified metrics directly without adding unverified employers, job titles, or numbers.'
+          : 'STRICT FACTUAL GROUNDING: Never invent unstated employers, job titles (stay true to Candidate Target Role), fake project names, or unverified metrics. For intro/background questions, anchor on Candidate Summary, Target Role, Core Skills, and real projects; weave retrieved PERSONAL GROUND TRUTH DATASET facts in naturally when relevant.'
       }
 2. Immediately on a new line after the spoken answer, print the exact delimiter:
 ${META_MARKER}
@@ -2347,6 +2375,7 @@ ${META_MARKER}
         category = 'technical',
         spokenAnswer,
         resumeSummary = '',
+        candidateProfile,
         matchedEntries = [],
         citations = [],
       } = req.body as {
@@ -2354,6 +2383,12 @@ ${META_MARKER}
         category?: QuestionCategory;
         spokenAnswer?: string;
         resumeSummary?: string;
+        candidateProfile?: {
+          fullName?: string;
+          targetRole?: string;
+          coreSkills?: string[];
+          projectNames?: string[];
+        };
         matchedEntries?: unknown[];
         citations?: DatasetCitation[];
       };
@@ -2370,11 +2405,15 @@ ${META_MARKER}
         return;
       }
 
+      const hasCandidateContext = Boolean(
+        safeTrimmedString(resumeSummary) || safeTrimmedString(candidateProfile?.targetRole)
+      );
       const safeMatched = Array.isArray(matchedEntries)
         ? matchedEntries
             .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
             .slice(0, 5)
             .map((item) => sanitizeDatasetEntry(item))
+            .filter((entry) => !hasCandidateContext || !isSampleDatasetEntry(entry))
         : [];
 
       const decisionsAi = getAiClient('v1beta');
@@ -2385,6 +2424,7 @@ ${META_MARKER}
           category,
           spokenAnswer: spokenAnswer.trim(),
           resumeSummary: safeTrimmedString(resumeSummary).slice(0, 1200),
+          candidateProfile,
           matchedEntries: safeMatched,
           citations: Array.isArray(citations) ? citations.slice(0, 5) : [],
         }),
@@ -2532,6 +2572,12 @@ ${META_MARKER}
       }
 
       const isConsulting = engagementType === 'consulting';
+      const hasCandidateResume = Boolean(
+        resume &&
+          (Boolean(normalizeResumeProjects(resume.projects, 1).length) ||
+            Boolean(safeTrimmedString(resume.summary)) ||
+            Boolean(safeTrimmedString(resume.rawText)))
+      );
       const primaryModel = deepThinking ? 'gemini-4-hydrogen' : 'gemini-3.1-flash-lite';
       const fallbackModel = deepThinking ? 'gemini-3.1-flash-lite' : 'gemini-4-hydrogen';
       const resumeBlock = buildResumeContextBlock(resume);
@@ -2540,6 +2586,7 @@ ${META_MARKER}
       const datasetRetrieval = await retrieveDatasetContextForPrompt({
         question: message,
         rawDatasetEntries: datasetEntries,
+        hasCandidateResume,
         topK: 3,
       });
 

@@ -64,3 +64,28 @@ test('buildRubricAuditResultFromDecisions surfaces reground alert when grounding
   assert.equal(result.needsReground, true);
   assert.equal(result.status, 'complete');
 });
+
+test('buildRubricAuditInput includes candidateProfile ground truth when provided', () => {
+  const auditInput = buildRubricAuditInput({
+    question: 'Tell me about yourself',
+    category: 'behavioral',
+    spokenAnswer: 'I am a Cloud Engineer specializing in AWS and Terraform.',
+    resumeSummary: 'Cloud Engineer building Kubernetes and Terraform automation.',
+    candidateProfile: {
+      fullName: 'Baalebos',
+      targetRole: 'Cloud Engineer',
+      coreSkills: ['AWS', 'Terraform', 'Kubernetes'],
+      projectNames: ['TownScribe'],
+    },
+  });
+
+  assert.equal(auditInput.length, 2);
+  const groundTruth = JSON.parse(auditInput[1].text) as {
+    candidateGroundTruth: {
+      candidateProfile?: { targetRole?: string; projectNames?: string[] };
+    };
+  };
+  assert.equal(groundTruth.candidateGroundTruth.candidateProfile?.targetRole, 'Cloud Engineer');
+  assert.deepEqual(groundTruth.candidateGroundTruth.candidateProfile?.projectNames, ['TownScribe']);
+});
+

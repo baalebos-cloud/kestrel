@@ -6,6 +6,7 @@ import type {
   SavedSession,
 } from '../types.ts';
 import { retrieveTopDatasetEntries } from './hybridRetrieval.ts';
+import { isSampleDatasetEntry } from './personalDataset.ts';
 import { inferQuestionCategory, similarityRatio } from './questionDetector.ts';
 
 export function filterSessions(sessions: SavedSession[], query: string): SavedSession[] {
@@ -98,12 +99,22 @@ export function buildOfflineCoachingAnswer(
 ): CoachingAnswer {
   const category = inferQuestionCategory(question);
 
+  const hasRealResume = Boolean(
+    resume &&
+      ((resume.projects && resume.projects.length > 0) ||
+        Boolean(resume.summary?.trim()) ||
+        Boolean(resume.rawText?.trim()))
+  );
+  const usableDatasetEntries = (datasetEntries || []).filter(
+    (entry) => !hasRealResume || !isSampleDatasetEntry(entry)
+  );
+
   // 0. Check user's Personal Dataset (Q&A pairs & STAR Story Bank) first
-  if (datasetEntries && datasetEntries.length > 0) {
+  if (usableDatasetEntries.length > 0) {
     const matches = retrieveTopDatasetEntries({
       query: question,
       categoryHint: category,
-      entries: datasetEntries,
+      entries: usableDatasetEntries,
       topK: 3,
       minScore: 0.35,
     });

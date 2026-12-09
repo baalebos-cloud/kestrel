@@ -79,6 +79,7 @@ import {
   similarityRatio,
 } from './utils/questionDetector';
 import { buildOfflineCoachingAnswer } from './utils/offlineVault';
+import { isSampleDatasetEntry } from './utils/personalDataset';
 import { getQuickPromptsForEngagement } from './utils/consultingPrep';
 import { computeResumeJobOverlap } from './utils/jobDescription';
 import { DEFAULT_TOGGLE_SHORTCUT, matchesShortcut } from './utils/shortcutMatcher';
@@ -579,12 +580,25 @@ export default function App() {
       patchAnswerRubricAudit(completedAnswer.id, pendingAudit);
 
       const currentDataset = datasetEntriesRef.current;
+      const hasRealResume = Boolean(
+        resumeRef.current &&
+          (resumeRef.current.summary?.trim() ||
+            resumeRef.current.projects.length > 0 ||
+            (resumeRef.current.fullName &&
+              resumeRef.current.fullName.trim().toLowerCase() !== 'candidate'))
+      );
+      const hasNonSampleEntries = currentDataset.some((e) => !isSampleDatasetEntry(e));
+      const effectiveDataset =
+        hasRealResume || hasNonSampleEntries
+          ? currentDataset.filter((e) => !isSampleDatasetEntry(e))
+          : currentDataset;
+
       const matched =
-        currentDataset.length > 0
+        effectiveDataset.length > 0
           ? retrieveTopDatasetEntries({
               query: completedAnswer.question,
               categoryHint: completedAnswer.category,
-              entries: currentDataset,
+              entries: effectiveDataset,
               topK: 4,
               minScore: 0.28,
             }).map((m) => m.entry)
@@ -601,6 +615,14 @@ export default function App() {
             category: completedAnswer.category,
             spokenAnswer: completedAnswer.spokenAnswer,
             resumeSummary: resumeRef.current?.summary || '',
+            candidateProfile: resumeRef.current
+              ? {
+                  fullName: resumeRef.current.fullName,
+                  targetRole: resumeRef.current.targetRole,
+                  coreSkills: resumeRef.current.coreSkills.slice(0, 16),
+                  projectNames: resumeRef.current.projects.map((p) => p.name).slice(0, 12),
+                }
+              : undefined,
             matchedEntries: matched,
             citations: completedAnswer.citations || [],
           }),
@@ -1939,6 +1961,7 @@ export default function App() {
         {activeTab === 'dataset' && (
           <PersonalDatasetPanel
             entries={datasetEntries}
+            resume={resume}
             onSaveEntry={handleSaveDatasetEntry}
             onSaveBatch={handleSaveDatasetBatch}
             onDeleteEntry={handleDeleteDatasetEntry}

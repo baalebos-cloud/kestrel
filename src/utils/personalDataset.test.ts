@@ -1,13 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildPersonalDatasetEntriesFromResume,
   computeEntryReadiness,
   exportDatasetToCsv,
   exportDatasetToJson,
+  isSampleDatasetEntry,
   parseDatasetCsv,
   parseDatasetImport,
   parseDatasetJson,
   parseDatasetMarkdown,
+  SAMPLE_DATASET_ENTRIES,
   sanitizeDatasetEntry,
 } from './personalDataset.ts';
 
@@ -104,3 +107,46 @@ test('computeEntryReadiness flags missing metrics cleanly', () => {
   assert.equal(report.ready, false);
   assert.ok(report.warnings.length >= 1);
 });
+
+test('isSampleDatasetEntry detects built-in demo entries without flagging real user entries', () => {
+  for (const sample of SAMPLE_DATASET_ENTRIES) {
+    assert.equal(isSampleDatasetEntry(sample), true);
+  }
+
+  const realUserEntry = sanitizeDatasetEntry({
+    id: 'qa-baalebos-intro',
+    entryType: 'qa',
+    title: 'Cloud Engineering & Infrastructure Background',
+    companyOrProject: 'Baalebos',
+    question: 'Tell me about yourself',
+    answer: 'I am a Cloud Engineer focused on AWS, Terraform, and Kubernetes.',
+  });
+  assert.equal(isSampleDatasetEntry(realUserEntry), false);
+});
+
+test('buildPersonalDatasetEntriesFromResume generates grounded Q&A and project STAR entries', () => {
+  const entries = buildPersonalDatasetEntriesFromResume({
+    fullName: 'Baalebos',
+    targetRole: 'Cloud Engineer',
+    yearsExperience: '5 years',
+    summary: 'Designing resilient multi-region AWS and Kubernetes platforms with Terraform.',
+    coreSkills: ['AWS', 'Terraform', 'Kubernetes', 'Docker'],
+    projects: [
+      {
+        name: 'TownScribe',
+        impact: 'Built automated civic news aggregation deployed on Kubernetes with zero-downtime releases.',
+        techStack: ['TypeScript', 'Kubernetes', 'Terraform'],
+      },
+    ],
+  });
+
+  assert.equal(entries.length, 2);
+  assert.equal(entries[0].entryType, 'qa');
+  assert.ok(entries[0].answer.includes('Cloud Engineer'));
+  assert.ok(entries[0].answer.includes('Baalebos'));
+  assert.equal(entries[1].entryType, 'star');
+  assert.equal(entries[1].companyOrProject, 'TownScribe');
+  assert.equal(isSampleDatasetEntry(entries[0]), false);
+  assert.equal(isSampleDatasetEntry(entries[1]), false);
+});
+
