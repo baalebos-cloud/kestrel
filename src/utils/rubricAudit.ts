@@ -3,8 +3,8 @@ import type {
   PersonalDatasetEntry,
   QuestionCategory,
   RubricAuditResult,
-} from '../types';
-import { tokenizeLexical } from './personalDataset';
+} from '../types.ts';
+import { tokenizeLexical } from './personalDataset.ts';
 
 export function computeDeterministicUtilization(
   spokenAnswer: string,

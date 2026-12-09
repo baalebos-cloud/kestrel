@@ -2,8 +2,8 @@ import type {
   DatasetEntryType,
   PersonalDatasetEntry,
   QuestionCategory,
-} from '../types';
-import { normalizeStringList, safeTrimmedString } from './profileSanitizer';
+} from '../types.ts';
+import { normalizeStringList, safeTrimmedString } from './profileSanitizer.ts';
 
 const STOP_WORDS = new Set([
   'a', 'an', 'and', 'are', 'as', 'at', 'be', 'been', 'being', 'but', 'by',

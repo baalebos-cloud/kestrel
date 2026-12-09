@@ -3,7 +3,7 @@ import type {
   EngagementType,
   InterviewMode,
   QuestionCategory,
-} from '../types';
+} from '../types.ts';
 import { normalizeStringList, safeTrimmedString } from './profileSanitizer.ts';
 
 export function buildConsultingContextBlock(

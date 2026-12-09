@@ -4,9 +4,9 @@ import type {
   PersonalDatasetEntry,
   ResumeProfile,
   SavedSession,
-} from '../types';
-import { retrieveTopDatasetEntries } from './hybridRetrieval';
-import { inferQuestionCategory, similarityRatio } from './questionDetector';
+} from '../types.ts';
+import { retrieveTopDatasetEntries } from './hybridRetrieval.ts';
+import { inferQuestionCategory, similarityRatio } from './questionDetector.ts';
 
 export function filterSessions(sessions: SavedSession[], query: string): SavedSession[] {
   const q = query.trim().toLowerCase();

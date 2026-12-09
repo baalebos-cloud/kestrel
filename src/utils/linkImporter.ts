@@ -1,4 +1,4 @@
-import type { ResumeProfile, ResumeProject } from '../types';
+import type { ResumeProfile, ResumeProject } from '../types.ts';
 import {
   normalizeResumeProjects,
   normalizeStringList,

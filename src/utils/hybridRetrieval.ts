@@ -2,8 +2,8 @@ import type {
   DatasetCitation,
   PersonalDatasetEntry,
   QuestionCategory,
-} from '../types';
-import { buildEntrySearchableText, tokenizeLexical } from './personalDataset';
+} from '../types.ts';
+import { buildEntrySearchableText, tokenizeLexical } from './personalDataset.ts';
 
 export interface RetrievedDatasetMatch {
   entry: PersonalDatasetEntry;

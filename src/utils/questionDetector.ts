@@ -4,7 +4,7 @@ import type {
   DatasetCitation,
   QuestionCategory,
   RubricAuditResult,
-} from '../types';
+} from '../types.ts';
 
 const BACKCHANNEL_PHRASES = new Set([
   'ok',
