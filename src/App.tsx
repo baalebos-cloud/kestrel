@@ -32,8 +32,11 @@ import type {
 } from './types';
 import {
   auth,
+  completeGoogleRedirectSignIn,
+  formatFirebaseAuthError,
   getAuthHeaders,
   signInWithGooglePopup,
+  signInWithGoogleRedirect,
   signOutUser,
 } from './firebase';
 import {
@@ -179,6 +182,10 @@ export default function App() {
 
   // Monitor Firebase Auth session and clear memory cleanly on sign-out
   useEffect(() => {
+    void completeGoogleRedirectSignIn().catch((err) => {
+      const host = typeof window !== 'undefined' ? window.location.host : undefined;
+      setAuthError(formatFirebaseAuthError(err, host));
+    });
     const unsubscribe = onAuthStateChanged(auth, (user) => {
       setAuthUser(user);
       setAuthReady(true);
@@ -329,14 +336,40 @@ export default function App() {
   const handleSignIn = useCallback(async () => {
     setIsSigningIn(true);
     setAuthError(null);
+    const host = typeof window !== 'undefined' ? window.location.host : undefined;
     try {
       await signInWithGooglePopup();
     } catch (err) {
+      const code = (err as { code?: string })?.code || '';
+      if (
+        code === 'auth/popup-blocked' ||
+        code === 'auth/operation-not-supported-in-this-environment'
+      ) {
+        try {
+          await signInWithGoogleRedirect();
+          return;
+        } catch (redirectErr) {
+          setAuthError(formatFirebaseAuthError(redirectErr, host));
+          return;
+        }
+      }
       const msg = err instanceof Error ? err.message : 'Google Sign-In failed.';
-      if (!msg.includes('popup-closed-by-user')) {
-        setAuthError(msg);
+      if (!msg.includes('popup-closed-by-user') && code !== 'auth/cancelled-popup-request') {
+        setAuthError(formatFirebaseAuthError(err, host));
       }
     } finally {
+      setIsSigningIn(false);
+    }
+  }, []);
+
+  const handleRedirectSignIn = useCallback(async () => {
+    setIsSigningIn(true);
+    setAuthError(null);
+    const host = typeof window !== 'undefined' ? window.location.host : undefined;
+    try {
+      await signInWithGoogleRedirect();
+    } catch (err) {
+      setAuthError(formatFirebaseAuthError(err, host));
       setIsSigningIn(false);
     }
   }, []);
@@ -1271,6 +1304,7 @@ export default function App() {
     return (
       <AuthGateScreen
         onSignIn={() => void handleSignIn()}
+        onRedirectSignIn={() => void handleRedirectSignIn()}
         isSigningIn={isSigningIn}
         error={authError}
       />

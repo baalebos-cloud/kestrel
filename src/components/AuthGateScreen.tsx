@@ -3,12 +3,14 @@ import { Database, Lock, ShieldCheck, Sparkles } from 'lucide-react';
 
 interface AuthGateScreenProps {
   onSignIn: () => void;
+  onRedirectSignIn?: () => void;
   isSigningIn: boolean;
   error: string | null;
 }
 
 export const AuthGateScreen: React.FC<AuthGateScreenProps> = ({
   onSignIn,
+  onRedirectSignIn,
   isSigningIn,
   error,
 }) => {
@@ -78,25 +80,39 @@ export const AuthGateScreen: React.FC<AuthGateScreenProps> = ({
             {error && (
               <div
                 role="alert"
-                className="rounded-lg border border-rose-500/40 bg-rose-950/30 px-3 py-2 text-xs text-rose-200"
+                className="rounded-lg border border-rose-500/40 bg-rose-950/30 px-3 py-2 text-xs leading-relaxed text-rose-200"
               >
                 {error}
               </div>
             )}
 
-            <button
-              type="button"
-              onClick={onSignIn}
-              disabled={isSigningIn}
-              className="inline-flex w-full min-h-[44px] items-center justify-center gap-2.5 rounded-lg bg-sky-500 px-4 py-2.5 text-sm font-semibold text-slate-950 transition-colors hover:bg-sky-400 disabled:opacity-60"
-            >
-              <Sparkles className="h-4 w-4" />
-              <span>{isSigningIn ? 'Signing in...' : 'Continue with Google'}</span>
-            </button>
+            <div className="space-y-2.5">
+              <button
+                type="button"
+                onClick={onSignIn}
+                disabled={isSigningIn}
+                className="inline-flex w-full min-h-[44px] items-center justify-center gap-2.5 rounded-lg bg-sky-500 px-4 py-2.5 text-sm font-semibold text-slate-950 transition-colors hover:bg-sky-400 disabled:opacity-60"
+              >
+                <Sparkles className="h-4 w-4" />
+                <span>{isSigningIn ? 'Signing in...' : 'Continue with Google'}</span>
+              </button>
+
+              {onRedirectSignIn && (
+                <button
+                  type="button"
+                  onClick={onRedirectSignIn}
+                  disabled={isSigningIn}
+                  className="inline-flex w-full min-h-[36px] items-center justify-center rounded-lg border border-slate-800 bg-[#090C10] px-3 py-1.5 text-xs font-medium text-slate-300 transition-colors hover:border-slate-700 hover:text-white disabled:opacity-50"
+                >
+                  Having popup trouble on mobile? Try redirect sign-in
+                </button>
+              )}
+            </div>
 
             <p className="text-[11px] leading-relaxed text-slate-500">
               Each person signs in with their own Google account so personal Q&amp;A banks,
-              resumes, and session recordings stay strictly private.
+              resumes, and session recordings stay strictly private. On phones, open the Shared
+              App URL in Chrome or Safari rather than an in-app webview.
             </p>
           </div>
         </div>

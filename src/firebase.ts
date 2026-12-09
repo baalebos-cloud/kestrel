@@ -2,7 +2,9 @@ import { initializeApp } from 'firebase/app';
 import {
   GoogleAuthProvider,
   getAuth,
+  getRedirectResult,
   signInWithPopup,
+  signInWithRedirect,
   signOut,
   type User,
 } from 'firebase/auth';
@@ -89,6 +91,38 @@ void testConnection();
 export async function signInWithGooglePopup(): Promise<User> {
   const result = await signInWithPopup(auth, googleProvider);
   return result.user;
+}
+
+export async function signInWithGoogleRedirect(): Promise<void> {
+  await signInWithRedirect(auth, googleProvider);
+}
+
+export async function completeGoogleRedirectSignIn(): Promise<User | null> {
+  const result = await getRedirectResult(auth);
+  return result?.user ?? null;
+}
+
+export function formatFirebaseAuthError(error: unknown, currentHost?: string): string {
+  const raw = error instanceof Error ? error.message : String(error || '');
+  const code = (error as { code?: string })?.code || '';
+  const hostNote = currentHost ? ` (${currentHost})` : '';
+
+  if (code === 'auth/unauthorized-domain' || raw.includes('unauthorized-domain')) {
+    return `This domain${hostNote} is not yet allowlisted in Firebase Authentication → Settings → Authorized domains. Add "${currentHost || 'your deployed domain'}" there, then retry.`;
+  }
+  if (
+    code === 'auth/popup-blocked' ||
+    code === 'auth/operation-not-supported-in-this-environment'
+  ) {
+    return 'Mobile browser blocked the Google popup. Tap "Try redirect sign-in" below, or open this link directly in Safari or Chrome (not an in-app browser).';
+  }
+  if (raw.toLowerCase().includes('requested action is invalid')) {
+    return `Firebase rejected the sign-in callback${hostNote}. Open the Shared/Deployed link directly in Chrome or Safari (outside in-app browsers/PWA icons), and verify "${currentHost || 'this domain'}" is added to Firebase Authorized domains.`;
+  }
+  if (code === 'auth/network-request-failed') {
+    return 'Network error while contacting Google Sign-In. Check mobile connectivity and retry.';
+  }
+  return raw || 'Google Sign-In failed.';
 }
 
 export async function signOutUser(): Promise<void> {
