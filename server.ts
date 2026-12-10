@@ -55,6 +55,22 @@ import {
   withModelFailover,
 } from './src/utils/modelFailover.ts';
 import { extractPdfTextFromBase64 } from './src/utils/pdfExtractor.ts';
+import { resolveAuthPolicy, type AuthPolicy } from './server/authPolicy.ts';
+import {
+  MemoryTokenBucketStore,
+  rateLimit,
+  scaledRule,
+  type RateLimitRule,
+} from './server/rateLimiter.ts';
+import { readTextCapped, safeFetch, UnsafeUrlError } from './server/safeFetch.ts';
+import {
+  ConcurrentSessionRegistry,
+  isAllowedOrigin,
+  loadWsLimits,
+  MessageRateGuard,
+  parseAllowedOrigins,
+  parseAuthFrame,
+} from './server/wsGuard.ts';
 import { mergeWithHeuristicFallback } from './src/utils/resumeFallbackParser.ts';
 import { DelimitedStreamParser, META_MARKER } from './src/utils/streamDelimiter.ts';
 import {
@@ -85,13 +101,14 @@ let cachedAdminAuth: AdminAuth | null | undefined;
 function getAdminAuthInstance(): AdminAuth | null {
   if (cachedAdminAuth !== undefined) return cachedAdminAuth;
   try {
-    const configPath = path.resolve(__dirname, 'firebase-applet-config.json');
-    if (!fs.existsSync(configPath)) {
-      cachedAdminAuth = null;
-      return null;
+    let projectId = process.env.FIREBASE_PROJECT_ID?.trim() || '';
+    if (!projectId) {
+      const configPath = path.resolve(__dirname, 'firebase-applet-config.json');
+      if (fs.existsSync(configPath)) {
+        const raw = JSON.parse(fs.readFileSync(configPath, 'utf8')) as { projectId?: string };
+        projectId = raw?.projectId?.trim() || '';
+      }
     }
-    const raw = JSON.parse(fs.readFileSync(configPath, 'utf8')) as { projectId?: string };
-    const projectId = raw?.projectId?.trim();
     if (!projectId || projectId === 'remixed-project-id') {
       cachedAdminAuth = null;
       return null;
@@ -99,42 +116,69 @@ function getAdminAuthInstance(): AdminAuth | null {
     const app = getApps().length ? getApp() : initializeAdminApp({ projectId });
     cachedAdminAuth = getAdminAuth(app);
     return cachedAdminAuth;
-  } catch {
+  } catch (err) {
+    console.error('Firebase Admin initialisation failed:', err instanceof Error ? err.message : err);
     cachedAdminAuth = null;
     return null;
   }
 }
 
-async function verifyBearerToken(authHeader?: string): Promise<string | null> {
+let cachedAuthPolicy: AuthPolicy | undefined;
+function getAuthPolicy(): AuthPolicy {
+  if (!cachedAuthPolicy) {
+    cachedAuthPolicy = resolveAuthPolicy({
+      nodeEnv: process.env.NODE_ENV,
+      authDisabledFlag: process.env.AUTH_DISABLED,
+      adminAvailable: Boolean(getAdminAuthInstance()),
+    });
+  }
+  return cachedAuthPolicy;
+}
+
+class AuthError extends Error {}
+
+/** Returns the verified UID. Throws AuthError when the token is missing or invalid. */
+async function verifyBearerToken(authHeader?: string): Promise<string> {
   const adminAuth = getAdminAuthInstance();
-  if (!adminAuth) return null;
+  if (!adminAuth) {
+    throw new AuthError('Authentication service is not configured.');
+  }
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    throw new Error('Authentication required. Please sign in with Google.');
+    throw new AuthError('Authentication required. Please sign in with Google.');
   }
   const token = authHeader.slice(7).trim();
   if (!token) {
-    throw new Error('Missing Firebase authentication token.');
+    throw new AuthError('Missing Firebase authentication token.');
   }
-  const decoded = await adminAuth.verifyIdToken(token);
+  let decoded: Awaited<ReturnType<AdminAuth['verifyIdToken']>>;
+  try {
+    decoded = await adminAuth.verifyIdToken(token);
+  } catch {
+    throw new AuthError('Your session has expired or is invalid. Please sign in again.');
+  }
   if (decoded.email && decoded.email_verified === false) {
-    throw new Error('Verified email required to access Kestrel cloud services.');
+    throw new AuthError('Verified email required to access Kestrel cloud services.');
   }
   return decoded.uid;
 }
 
 const requireFirebaseAuth: express.RequestHandler = async (req, res, next) => {
-  const adminAuth = getAdminAuthInstance();
-  if (!adminAuth) {
+  const policy = getAuthPolicy();
+  if (policy.mode === 'disabled') {
     next();
+    return;
+  }
+  if (policy.mode === 'unavailable') {
+    res.status(503).json({ error: 'Authentication service is not configured on this server.' });
     return;
   }
   try {
     const uid = await verifyBearerToken(req.headers.authorization);
-    (req as express.Request & { authUid?: string }).authUid = uid || undefined;
+    (req as express.Request & { authUid?: string }).authUid = uid;
     next();
   } catch (err) {
     res.status(401).json({
-      error: err instanceof Error ? err.message : 'Unauthorized request.',
+      error: err instanceof AuthError ? err.message : 'Unauthorized request.',
     });
   }
 };
@@ -444,8 +488,12 @@ const GITHUB_FETCH_HEADERS = {
   Accept: 'application/vnd.github+json',
 };
 
+// r.jina.ai renders JS-heavy pages server-side. It receives the user's URL, so
+// it can be switched off with READER_PROXY_ENABLED=false for stricter privacy.
+const readerProxyEnabled = (process.env.READER_PROXY_ENABLED || 'true').trim().toLowerCase() !== 'false';
+
 async function fetchReadableViaJina(url: string): Promise<string> {
-  if (!isSafePublicUrl(url)) return '';
+  if (!readerProxyEnabled || !isSafePublicUrl(url)) return '';
   try {
     const res = await fetch(`https://r.jina.ai/${url}`, {
       headers: {
@@ -456,7 +504,9 @@ async function fetchReadableViaJina(url: string): Promise<string> {
       signal: AbortSignal.timeout(8000),
     });
     if (!res.ok) return '';
-    const text = (await res.text()).replace(/\s+\n/g, '\n').trim();
+    const text = (await readTextCapped(res, 1024 * 1024))
+      .replace(/\s+\n/g, '\n')
+      .trim();
     return text.slice(0, 12000);
   } catch {
     return '';
@@ -468,23 +518,20 @@ async function fetchPublicHtmlText(
 ): Promise<{ text: string; isSparse: boolean; viaReader?: boolean }> {
   let directError: Error | null = null;
   try {
-    const res = await fetch(url, {
+    // safeFetch validates every redirect hop and every resolved IP (SSRF guard).
+    const res = await safeFetch(url, {
       headers: {
         'User-Agent':
           'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
         Accept: 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8',
         'Accept-Language': 'en-US,en;q=0.9',
       },
-      redirect: 'follow',
       signal: AbortSignal.timeout(7000),
     });
-    if (res.url && !isSafePublicUrl(res.url)) {
-      throw new Error('Redirected to a restricted host.');
-    }
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}`);
     }
-    const body = await res.text();
+    const body = await readTextCapped(res, 2 * 1024 * 1024);
     const contentType = (res.headers.get('content-type') || '').toLowerCase();
     const text = contentType.includes('text/plain')
       ? body.trim().slice(0, 10000)
@@ -500,8 +547,10 @@ async function fetchPublicHtmlText(
     return { text, isSparse: true };
   } catch (err) {
     directError = err instanceof Error ? err : new Error(String(err));
-    if (directError.message === 'Redirected to a restricted host.') {
-      throw directError;
+    // undici wraps connect-time errors; surface SSRF refusals without retrying via the reader.
+    const cause = (err as { cause?: unknown })?.cause;
+    if (err instanceof UnsafeUrlError || cause instanceof UnsafeUrlError) {
+      throw new Error('URL points to a restricted or non-public host.');
     }
     const readerText = await fetchReadableViaJina(url);
     if (readerText.length >= 160) {
@@ -823,7 +872,28 @@ async function fetchGitHubRepoContext(
 
 async function createApp() {
   const app = express();
-  app.use(express.json({ limit: '15mb' }));
+  app.disable('x-powered-by');
+  // Cloud Run / load balancers append the client IP to X-Forwarded-For; trust
+  // exactly that many hops so req.ip cannot be spoofed by the client.
+  app.set('trust proxy', Number.parseInt(process.env.TRUST_PROXY_HOPS || '1', 10) || 0);
+
+  // Body limits sized per route instead of one global 15 MB allowance.
+  const largeUploadJson = express.json({ limit: '15mb' }); // base64 PDFs / audio
+  const contextJson = express.json({ limit: '4mb' }); // resume + dataset context
+  app.use(['/api/resume/parse', '/api/job/parse', '/api/interview/transcribe'], largeUploadJson);
+  app.use(
+    [
+      '/api/interview/answer-stream',
+      '/api/interview/answer',
+      '/api/interview/chat',
+      '/api/interview/audit',
+      '/api/dataset/embed',
+      '/api/resume/import-links',
+      '/api/consulting/prep',
+    ],
+    contextJson
+  );
+  app.use(express.json({ limit: '512kb' }));
 
   app.get('/api/health', (_req, res) => {
     const fallbackProviders = getConfiguredFallbackProviders();
@@ -836,7 +906,7 @@ async function createApp() {
       ),
       fallbackProviders: fallbackProviders.map((p) => p.label),
       geminiCoolingDown: geminiCooldown.isCoolingDown(),
-      authEnabled: Boolean(getAdminAuthInstance()),
+      authEnabled: getAuthPolicy().mode === 'enforce',
     });
   });
 
@@ -846,6 +916,34 @@ async function createApp() {
   app.use('/api/job', requireFirebaseAuth);
   app.use('/api/dataset', requireFirebaseAuth);
   app.use('/api/interview', requireFirebaseAuth);
+
+  // Per-user (or per-IP when auth is disabled in dev) budgets on every paid AI
+  // route. RATE_LIMIT_SCALE multiplies all budgets (e.g. 2 doubles them).
+  const rateLimitStore = new MemoryTokenBucketStore();
+  const rateScale = Number.parseFloat(process.env.RATE_LIMIT_SCALE || '1');
+  const perMinute = (max: number): RateLimitRule => scaledRule({ max, windowMs: 60_000 }, rateScale);
+  const sweepTimer = setInterval(() => rateLimitStore.sweep(2 * 60 * 60_000), 5 * 60_000);
+  sweepTimer.unref();
+
+  const routeBudgets: Array<[string[], string, RateLimitRule]> = [
+    [['/api/interview/detect-question'], 'detect', perMinute(90)],
+    [['/api/interview/answer-stream', '/api/interview/answer'], 'answer', perMinute(30)],
+    [['/api/interview/transcribe'], 'transcribe', perMinute(30)],
+    [['/api/interview/audit'], 'audit', perMinute(30)],
+    [['/api/interview/chat'], 'chat', perMinute(20)],
+    [['/api/dataset/embed'], 'embed', perMinute(20)],
+    [['/api/resume'], 'resume', perMinute(10)],
+    [['/api/job'], 'job', perMinute(10)],
+    [['/api/consulting'], 'consulting', perMinute(10)],
+  ];
+  // Hourly ceiling across all AI routes caps total spend per user.
+  app.use(
+    ['/api/interview', '/api/dataset', '/api/resume', '/api/job', '/api/consulting'],
+    rateLimit(rateLimitStore, 'ai-hourly', scaledRule({ max: 600, windowMs: 60 * 60_000 }, rateScale))
+  );
+  for (const [paths, name, rule] of routeBudgets) {
+    app.use(paths, rateLimit(rateLimitStore, name, rule));
+  }
 
   // 0. Personal Dataset Batch Vectorization via gemini-embedding-2
   app.post('/api/dataset/embed', async (req, res) => {
@@ -2665,180 +2763,284 @@ ${META_MARKER}
   });
 
   const server = http.createServer(app);
+  server.headersTimeout = 65_000;
+  server.requestTimeout = 120_000;
 
   // WebSocket Bridges for Live API (gemini-3.8-live & gemini-3.5-transcribe-live)
-  const wss = new WebSocketServer({ noServer: true });
+  const wsLimits = loadWsLimits();
+  const allowedOrigins = parseAllowedOrigins(process.env.ALLOWED_ORIGINS);
+  const wsSessions = new ConcurrentSessionRegistry();
+  const wss = new WebSocketServer({ noServer: true, maxPayload: wsLimits.maxPayloadBytes });
 
-  server.on('upgrade', async (request, socket, head) => {
+  const rejectUpgrade = (socket: import('stream').Duplex, status: string) => {
+    socket.write(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+    socket.destroy();
+  };
+
+  server.on('upgrade', (request, socket, head) => {
     const reqUrl = request.url || '';
-    if (reqUrl.startsWith('/ws/live') || reqUrl.startsWith('/ws/transcribe')) {
-      const adminAuth = getAdminAuthInstance();
-      if (adminAuth) {
-        try {
-          const parsedUrl = new URL(reqUrl, 'http://localhost');
-          const token = parsedUrl.searchParams.get('token') || '';
-          if (!token) {
-            socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
-            socket.destroy();
-            return;
-          }
-          await adminAuth.verifyIdToken(token);
-        } catch {
-          socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
-          socket.destroy();
-          return;
-        }
-      }
-      wss.handleUpgrade(request, socket, head, (ws) => {
-        wss.emit('connection', ws, request);
-      });
+    const pathname = reqUrl.split('?')[0];
+    if (pathname !== '/ws/live' && pathname !== '/ws/transcribe') {
+      return; // Leave other upgrades (e.g. Vite HMR in development) untouched.
     }
-  });
-
-  wss.on('connection', async (clientWs: WebSocket, req) => {
-    const reqUrl = req.url || '';
-    const isTranscribeOnly = reqUrl.startsWith('/ws/transcribe');
-    let session: Awaited<ReturnType<GoogleGenAI['live']['connect']>> | null = null;
-
-    try {
-      const ai = getAiClient('v1beta');
-
-      if (isTranscribeOnly) {
-        session = await ai.live.connect({
-          model: 'gemini-3.5-transcribe-live',
-          config: {
-            responseModalities: [Modality.TEXT],
-            inputAudioTranscription: {
-              languageCodes: [],
-            },
-          },
-          callbacks: {
-            onmessage: (message: LiveServerMessage) => {
-              const content = message.serverContent;
-              if (content?.interimInputTranscription?.text) {
-                clientWs.send(
-                  JSON.stringify({
-                    type: 'interim',
-                    text: content.interimInputTranscription.text,
-                  })
-                );
-              }
-              if (content?.inputTranscription?.text) {
-                clientWs.send(
-                  JSON.stringify({
-                    type: 'final',
-                    text: content.inputTranscription.text,
-                  })
-                );
-              }
-            },
-            onerror: (err: unknown) => {
-              clientWs.send(
-                JSON.stringify({
-                  type: 'error',
-                  message: err instanceof Error ? err.message : 'Live transcription error',
-                })
-              );
-            },
-          },
-        });
-      } else {
-        session = await ai.live.connect({
-          model: 'gemini-3.8-live',
-          config: {
-            responseModalities: [Modality.AUDIO],
-            inputAudioTranscription: {},
-            outputAudioTranscription: {},
-            speechConfig: {
-              voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Zephyr' } },
-            },
-            systemInstruction:
-              'You are a concise, calm mock interviewer and interview coach. Listen to the candidate, ask sharp follow-up questions, and provide brief constructive feedback.',
-          },
-          callbacks: {
-            onmessage: (message: LiveServerMessage) => {
-              const content = message.serverContent;
-              if (content?.inputTranscription?.text) {
-                clientWs.send(
-                  JSON.stringify({
-                    type: 'inputTranscript',
-                    text: content.inputTranscription.text,
-                  })
-                );
-              }
-              if (content?.outputTranscription?.text) {
-                clientWs.send(
-                  JSON.stringify({
-                    type: 'outputTranscript',
-                    text: content.outputTranscription.text,
-                  })
-                );
-              }
-              for (const part of content?.modelTurn?.parts ?? []) {
-                if (part.inlineData?.data) {
-                  clientWs.send(
-                    JSON.stringify({
-                      type: 'audio',
-                      audio: part.inlineData.data,
-                    })
-                  );
-                }
-              }
-              if (content?.interrupted) {
-                clientWs.send(JSON.stringify({ type: 'interrupted' }));
-              }
-            },
-            onerror: (err: unknown) => {
-              clientWs.send(
-                JSON.stringify({
-                  type: 'error',
-                  message: err instanceof Error ? err.message : 'Live voice session error',
-                })
-              );
-            },
-          },
-        });
-      }
-
-      clientWs.send(
-        JSON.stringify({
-          type: 'ready',
-          model: isTranscribeOnly ? 'gemini-3.5-transcribe-live' : 'gemini-3.8-live',
-        })
-      );
-    } catch (err) {
-      const { message } = formatGeminiError(err);
-      clientWs.send(JSON.stringify({ type: 'error', message }));
-      clientWs.close();
+    if (getAuthPolicy().mode === 'unavailable') {
+      rejectUpgrade(socket, '503 Service Unavailable');
       return;
     }
+    if (!isAllowedOrigin(request.headers.origin, request.headers.host, allowedOrigins)) {
+      rejectUpgrade(socket, '403 Forbidden');
+      return;
+    }
+    // Authentication happens on the first frame (see below) so the Firebase ID
+    // token never appears in URLs or access logs.
+    wss.handleUpgrade(request, socket, head, (ws) => {
+      wss.emit('connection', ws, request);
+    });
+  });
 
+  const sendJson = (ws: WebSocket, payload: unknown) => {
+    if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(payload));
+  };
+
+  const authenticateSocket = (clientWs: WebSocket): Promise<string> =>
+    new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        clientWs.off('message', onFirstMessage);
+        reject(new Error('Authentication timed out.'));
+      }, wsLimits.authTimeoutMs);
+      const onFirstMessage = async (raw: unknown) => {
+        clearTimeout(timer);
+        const token = parseAuthFrame(raw);
+        if (token === null) {
+          reject(new Error('First frame must be an auth frame.'));
+          return;
+        }
+        const policy = getAuthPolicy();
+        if (policy.mode === 'disabled') {
+          resolve('anonymous-dev');
+          return;
+        }
+        try {
+          const uid = await verifyBearerToken(`Bearer ${token}`);
+          if (!uid) throw new Error('Unauthorized.');
+          resolve(uid);
+        } catch {
+          reject(new Error('Invalid or expired authentication token.'));
+        }
+      };
+      clientWs.once('message', onFirstMessage);
+    });
+
+  async function openLiveSession(clientWs: WebSocket, isTranscribeOnly: boolean, onUpstreamClose: () => void) {
+    const ai = getAiClient('v1beta');
+    if (isTranscribeOnly) {
+      return ai.live.connect({
+        model: 'gemini-3.5-transcribe-live',
+        config: {
+          responseModalities: [Modality.TEXT],
+          inputAudioTranscription: {
+            languageCodes: [],
+          },
+        },
+        callbacks: {
+          onmessage: (message: LiveServerMessage) => {
+            const content = message.serverContent;
+            if (content?.interimInputTranscription?.text) {
+              sendJson(clientWs, { type: 'interim', text: content.interimInputTranscription.text });
+            }
+            if (content?.inputTranscription?.text) {
+              sendJson(clientWs, { type: 'final', text: content.inputTranscription.text });
+            }
+          },
+          onerror: (err: unknown) => {
+            sendJson(clientWs, {
+              type: 'error',
+              message: err instanceof Error ? err.message : 'Live transcription error',
+            });
+          },
+          onclose: onUpstreamClose,
+        },
+      });
+    }
+    return ai.live.connect({
+      model: 'gemini-3.8-live',
+      config: {
+        responseModalities: [Modality.AUDIO],
+        inputAudioTranscription: {},
+        outputAudioTranscription: {},
+        speechConfig: {
+          voiceConfig: { prebuiltVoiceConfig: { voiceName: 'Zephyr' } },
+        },
+        systemInstruction:
+          'You are a concise, calm mock interviewer and interview coach. Listen to the candidate, ask sharp follow-up questions, and provide brief constructive feedback.',
+      },
+      callbacks: {
+        onmessage: (message: LiveServerMessage) => {
+          const content = message.serverContent;
+          if (content?.inputTranscription?.text) {
+            sendJson(clientWs, { type: 'inputTranscript', text: content.inputTranscription.text });
+          }
+          if (content?.outputTranscription?.text) {
+            sendJson(clientWs, { type: 'outputTranscript', text: content.outputTranscription.text });
+          }
+          for (const part of content?.modelTurn?.parts ?? []) {
+            if (part.inlineData?.data) {
+              sendJson(clientWs, { type: 'audio', audio: part.inlineData.data });
+            }
+          }
+          if (content?.interrupted) {
+            sendJson(clientWs, { type: 'interrupted' });
+          }
+        },
+        onerror: (err: unknown) => {
+          sendJson(clientWs, {
+            type: 'error',
+            message: err instanceof Error ? err.message : 'Live voice session error',
+          });
+        },
+        onclose: onUpstreamClose,
+      },
+    });
+  }
+
+  wss.on('connection', async (clientWs: WebSocket, req) => {
+    const isTranscribeOnly = (req.url || '').startsWith('/ws/transcribe');
+    let session: Awaited<ReturnType<GoogleGenAI['live']['connect']>> | null = null;
+    let sessionKey: string | null = null;
+    let closed = false;
+    const timers: Array<ReturnType<typeof setTimeout>> = [];
+    let idleTimer: ReturnType<typeof setTimeout> | undefined;
+    let isAlive = true;
+
+    const shutdown = (code: number, reason: string) => {
+      if (closed) return;
+      closed = true;
+      timers.forEach((t) => clearTimeout(t));
+      clearTimeout(idleTimer);
+      clearInterval(heartbeat);
+      if (sessionKey) wsSessions.release(sessionKey);
+      try {
+        session?.close();
+      } catch {
+        // Ignore cleanup errors
+      }
+      session = null;
+      if (clientWs.readyState === WebSocket.OPEN || clientWs.readyState === WebSocket.CONNECTING) {
+        clientWs.close(code, reason.slice(0, 120));
+      }
+    };
+
+    const armIdleTimer = () => {
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        sendJson(clientWs, { type: 'error', message: 'Live session closed after inactivity.' });
+        shutdown(4008, 'Idle timeout');
+      }, wsLimits.idleTimeoutMs);
+    };
+
+    clientWs.on('pong', () => {
+      isAlive = true;
+    });
+    const heartbeat = setInterval(() => {
+      if (!isAlive) {
+        clientWs.terminate();
+        shutdown(1001, 'Heartbeat lost');
+        return;
+      }
+      isAlive = false;
+      try {
+        clientWs.ping();
+      } catch {
+        // Socket already gone
+      }
+    }, wsLimits.heartbeatMs);
+    clientWs.on('close', () => shutdown(1000, 'Client closed'));
+    clientWs.on('error', () => shutdown(1011, 'Socket error'));
+
+    let uid: string;
+    try {
+      uid = await authenticateSocket(clientWs);
+    } catch (err) {
+      sendJson(clientWs, {
+        type: 'error',
+        message: err instanceof Error ? err.message : 'Unauthorized.',
+      });
+      shutdown(4401, 'Unauthorized');
+      return;
+    }
+    if (closed) return;
+
+    const principal = `uid:${uid}`;
+    if (!wsSessions.tryAcquire(principal, wsLimits.maxConcurrentPerUser)) {
+      sendJson(clientWs, {
+        type: 'error',
+        message: 'Too many live sessions open. Close another Kestrel tab and retry.',
+      });
+      shutdown(4429, 'Too many sessions');
+      return;
+    }
+    sessionKey = principal;
+
+    timers.push(
+      setTimeout(() => {
+        sendJson(clientWs, {
+          type: 'error',
+          message: 'Live session reached its maximum duration. Start listening again to continue.',
+        });
+        shutdown(4000, 'Max session duration');
+      }, wsLimits.maxSessionMs)
+    );
+    armIdleTimer();
+
+    const rateGuard = new MessageRateGuard(wsLimits.maxMessagesPerSecond);
     clientWs.on('message', (rawData) => {
+      armIdleTimer();
+      if (!rateGuard.allow()) {
+        sendJson(clientWs, { type: 'error', message: 'Audio stream rate exceeded.' });
+        shutdown(1008, 'Rate limit');
+        return;
+      }
       if (!session) return;
       try {
         const msg = JSON.parse(rawData.toString()) as {
-          audio?: string;
-          text?: string;
+          audio?: unknown;
+          text?: unknown;
         };
-        if (msg.audio) {
+        if (typeof msg.audio === 'string' && msg.audio) {
           session.sendRealtimeInput({
             audio: { data: msg.audio, mimeType: 'audio/pcm;rate=16000' },
           });
-        } else if (msg.text) {
-          session.sendRealtimeInput({ text: msg.text });
+        } else if (typeof msg.text === 'string' && msg.text) {
+          session.sendRealtimeInput({ text: msg.text.slice(0, 4000) });
         }
       } catch {
         // Ignore malformed frame
       }
     });
 
-    clientWs.on('close', () => {
-      try {
-        session?.close();
-      } catch {
-        // Ignore cleanup errors
+    try {
+      const opened = await openLiveSession(clientWs, isTranscribeOnly, () => {
+        sendJson(clientWs, { type: 'error', message: 'Live model session ended.' });
+        shutdown(1011, 'Upstream closed');
+      });
+      if (closed) {
+        try {
+          opened.close();
+        } catch {
+          // Ignore cleanup errors
+        }
+        return;
       }
-    });
+      session = opened;
+      sendJson(clientWs, {
+        type: 'ready',
+        model: isTranscribeOnly ? 'gemini-3.5-transcribe-live' : 'gemini-3.8-live',
+      });
+    } catch (err) {
+      const { message } = formatGeminiError(err);
+      sendJson(clientWs, { type: 'error', message });
+      shutdown(1011, 'Upstream connect failed');
+    }
   });
 
   if (process.env.NODE_ENV !== 'production') {
@@ -2864,6 +3066,9 @@ ${META_MARKER}
 
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`Kestrel Interview Copilot running on http://0.0.0.0:${PORT}`);
+    const policy = getAuthPolicy();
+    const log = policy.mode === 'enforce' ? console.log : console.error;
+    log(`[auth] mode=${policy.mode}: ${policy.reason}`);
   });
 }
 
