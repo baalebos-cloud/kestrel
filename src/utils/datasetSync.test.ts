@@ -7,6 +7,7 @@ import {
   EMPTY_DATASET_FINGERPRINT,
   fingerprintDataset,
   isDatasetFingerprint,
+  MAX_SYNCED_DATASET_ENTRIES,
 } from './datasetFingerprint.ts';
 
 function entry(id: string, updatedAt = 1, embedding?: number[]): PersonalDatasetEntry {
@@ -91,6 +92,18 @@ describe('createDatasetSyncClient', () => {
     assert.deepEqual(upload.entries[0].embedding, [0.12346]);
     assert.equal(calls[1].body.datasetFingerprint, fingerprintDataset(data));
     assert.equal('datasetEntries' in calls[1].body, false);
+  });
+
+  it('syncs at most the server retrieval limit so large vaults are not rejected', async () => {
+    const { client, calls } = harness([{ status: 200, body: { ok: 1 } }]);
+    const data = Array.from({ length: MAX_SYNCED_DATASET_ENTRIES + 50 }, (_, i) => entry(`e${i}`));
+    await client.postWithDataset('/api/interview/answer', { question: 'q' }, data);
+
+    const upload = calls[0].body as { entries: PersonalDatasetEntry[]; fingerprint: string };
+    assert.equal(upload.entries.length, MAX_SYNCED_DATASET_ENTRIES);
+    const bounded = data.slice(0, MAX_SYNCED_DATASET_ENTRIES);
+    assert.equal(upload.fingerprint, fingerprintDataset(bounded));
+    assert.equal(calls[1].body.datasetFingerprint, fingerprintDataset(bounded));
   });
 
   it('re-uploads once and retries when the server cache misses', async () => {

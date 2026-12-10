@@ -68,6 +68,7 @@ import { DatasetContextCache } from './server/datasetCache.ts';
 import {
   EMPTY_DATASET_FINGERPRINT,
   isDatasetFingerprint,
+  MAX_SYNCED_DATASET_ENTRIES,
 } from './src/utils/datasetFingerprint.ts';
 import {
   ConcurrentSessionRegistry,
@@ -284,7 +285,7 @@ async function retrieveDatasetContextForPrompt(opts: {
   };
 }
 
-const MAX_DATASET_ENTRIES = 250;
+const MAX_DATASET_ENTRIES = MAX_SYNCED_DATASET_ENTRIES;
 
 function sanitiseDatasetPayload(raw: unknown): PersonalDatasetEntry[] {
   if (!Array.isArray(raw)) return [];
@@ -923,7 +924,11 @@ async function createApp() {
 
   // Body limits sized per route instead of one global 15 MB allowance.
   const largeUploadJson = express.json({ limit: '15mb' }); // base64 PDFs / audio
-  const contextJson = express.json({ limit: '4mb' }); // resume + dataset context
+  const contextJson = express.json({ limit: '4mb' }); // resume + request context
+  // 250 entries at the sanitiser's per-field maximums plus compacted embeddings
+  // is ~6.5 MB, so the one-off dataset sync gets headroom above that.
+  const datasetSyncJson = express.json({ limit: '8mb' });
+  app.use('/api/dataset/context', datasetSyncJson);
   app.use(['/api/resume/parse', '/api/job/parse', '/api/interview/transcribe'], largeUploadJson);
   app.use(
     [
@@ -932,7 +937,6 @@ async function createApp() {
       '/api/interview/chat',
       '/api/interview/audit',
       '/api/dataset/embed',
-      '/api/dataset/context',
       '/api/resume/import-links',
       '/api/consulting/prep',
     ],

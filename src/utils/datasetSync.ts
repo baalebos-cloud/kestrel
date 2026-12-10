@@ -5,6 +5,7 @@
  */
 import type { PersonalDatasetEntry } from '../types.ts';
 import {
+  boundDatasetForSync,
   compactEmbedding,
   EMPTY_DATASET_FINGERPRINT,
   fingerprintDataset,
@@ -84,6 +85,7 @@ export function createDatasetSyncClient(deps: DatasetSyncDeps): DatasetSyncClien
 
   const client: DatasetSyncClient = {
     async ensureSynced(entries, opts = {}) {
+      entries = boundDatasetForSync(entries);
       const fingerprint = fingerprintDataset(entries);
       if (fingerprint === EMPTY_DATASET_FINGERPRINT && !opts.force) return fingerprint;
       if (!opts.force && syncedFingerprint === fingerprint) return fingerprint;
@@ -96,6 +98,7 @@ export function createDatasetSyncClient(deps: DatasetSyncDeps): DatasetSyncClien
     },
 
     async postWithDataset(url, body, entries, init = {}) {
+      entries = boundDatasetForSync(entries);
       const send = async (fingerprint: string) => {
         const headers = await deps.getHeaders({ 'Content-Type': 'application/json' });
         return fetchFn(url, {

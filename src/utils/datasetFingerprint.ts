@@ -8,6 +8,18 @@
 
 export const EMPTY_DATASET_FINGERPRINT = 'ds0-empty';
 
+/**
+ * The server retrieves from at most this many entries, so the client syncs only
+ * this many: a larger vault must not turn into a rejected upload.
+ */
+export const MAX_SYNCED_DATASET_ENTRIES = 250;
+
+export function boundDatasetForSync<T>(entries: readonly T[]): readonly T[] {
+  return entries.length > MAX_SYNCED_DATASET_ENTRIES
+    ? entries.slice(0, MAX_SYNCED_DATASET_ENTRIES)
+    : entries;
+}
+
 interface FingerprintableEntry {
   id: string;
   updatedAt?: number;
