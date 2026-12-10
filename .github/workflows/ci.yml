@@ -64,3 +64,28 @@ jobs:
 
       - name: Dependency audit (high and critical)
         run: bun audit --audit-level=high
+
+  container:
+    name: Container image
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build -t kestrel:ci .
+
+      - name: Boot, health and graceful stop
+        run: |
+          docker run -d --name kestrel -p 8080:8080 kestrel:ci
+          for i in $(seq 1 20); do
+            curl -fsS http://127.0.0.1:8080/api/health && break
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:8080/api/health
+          test "$(docker exec kestrel id -u)" != "0" || { echo "::error::container runs as root"; exit 1; }
+          docker stop -t 15 kestrel
+          code=$(docker inspect kestrel --format '{{.State.ExitCode}}')
+          docker logs kestrel | tail -5
+          test "$code" = "0" || { echo "::error::non-zero exit ($code) on SIGTERM"; exit 1; }

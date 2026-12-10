@@ -113,8 +113,11 @@ export function setRequestUser(principal: string): void {
 }
 
 /** One structured line per API request: route template, status, latency. */
+/** Probe endpoints hit every few seconds by the platform; not worth a log line each. */
+const UNLOGGED_PATHS = new Set(["/api/health", "/api/ready"]);
+
 export const accessLogMiddleware: RequestHandler = (req, res, next) => {
-  if (!req.path.startsWith("/api/")) {
+  if (!req.path.startsWith("/api/") || UNLOGGED_PATHS.has(req.path)) {
     next();
     return;
   }
