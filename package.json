@@ -41,7 +41,7 @@
     "eslint": "^10.16.0",
     "firebase": "^13.4.0",
     "lucide-react": "^1.88.0",
-    "motion": "^12.23.24",
+    "motion": "^15.0.1",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
     "tailwindcss": "^4.3.3",
