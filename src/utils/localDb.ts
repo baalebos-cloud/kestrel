@@ -209,6 +209,20 @@ async function kvDelete(key: string): Promise<void> {
   }
 }
 
+/**
+ * Client time at which the last successful cloud sync for this user started on
+ * this device. Used by vaultMerge to tell offline creations from records
+ * deleted on another device. Null means this device has never synced.
+ */
+export async function loadLastCloudSyncAt(uid: string): Promise<number | null> {
+  const value = await kvGet<number>(scopedKey(uid, 'lastCloudSyncAt'));
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+export async function saveLastCloudSyncAt(uid: string, at: number): Promise<void> {
+  await kvSet(scopedKey(uid, 'lastCloudSyncAt'), at);
+}
+
 export async function loadResumeProfile(uid?: string | null): Promise<ResumeProfile | null> {
   const saved = await kvGet<ResumeProfile>(scopedKey(uid, KEYS.RESUME));
   return saved ? sanitizeResumeProfile(saved) : null;

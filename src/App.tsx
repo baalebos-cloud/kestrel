@@ -42,14 +42,6 @@ import {
 import {
   clearLegacyAnonymousVault,
   DEFAULT_OVERLAY_SETTINGS,
-  inspectLegacyAnonymousVault,
-  loadChatHistory,
-  loadConsultingBrief,
-  loadDatasetEntries,
-  loadJobDescription,
-  loadOverlaySettings,
-  loadResumeProfile,
-  loadSavedSessions,
   saveChatHistory,
   saveConsultingBrief,
   saveDatasetEntries,
@@ -63,11 +55,6 @@ import {
   clearCloudChatMessages,
   deleteCloudDatasetEntry,
   deleteCloudSession,
-  ensureUserAccountDoc,
-  loadCloudChatMessages,
-  loadCloudContextDocs,
-  loadCloudDatasetEntries,
-  loadCloudSessions,
   markUserLocalVaultMigrated,
   saveCloudChatMessage,
   saveCloudContextDoc,
@@ -89,6 +76,7 @@ import { computeResumeJobOverlap } from './utils/jobDescription';
 import { DEFAULT_TOGGLE_SHORTCUT, matchesShortcut } from './utils/shortcutMatcher';
 import { supportsTabAudioCapture, useLiveTranscription } from './hooks/useAudioPipeline';
 import { useOnlineStatus } from './hooks/usePWAInstall';
+import { useVaultSync } from './hooks/useVaultSync';
 import { AuthGateScreen } from './components/AuthGateScreen';
 import { StealthOverlayHud } from './components/StealthOverlayHud';
 // Secondary tabs are code-split so the live overlay (the latency-critical
@@ -277,106 +265,18 @@ export default function App() {
     })();
   }, []);
 
-  // Hydrate UID-scoped IndexedDB immediately, then sync private Firestore vault
-  useEffect(() => {
-    const user = authUser;
-    if (!user) return;
-    let cancelled = false;
-    const uid = user.uid;
-
-    void (async () => {
-      try {
-        const [
-          localResume,
-          localJobDesc,
-          localBrief,
-          localDataset,
-          localSessions,
-          localChat,
-          localSettings,
-        ] = await Promise.all([
-          loadResumeProfile(uid),
-          loadJobDescription(uid),
-          loadConsultingBrief(uid),
-          loadDatasetEntries(uid),
-          loadSavedSessions(uid),
-          loadChatHistory(uid),
-          loadOverlaySettings(uid),
-        ]);
-        if (cancelled) return;
-        setResume(localResume);
-        setJobDescription(localJobDesc);
-        setConsultingBrief(localBrief);
-        setDatasetEntries(localDataset);
-        setSessions(localSessions);
-        setChatMessages(localChat);
-        setOverlaySettings(localSettings);
-
-        if (!navigator.onLine) return;
-
-        const accountStatus = await ensureUserAccountDoc(user);
-        if (cancelled) return;
-
-        const [cloudCtx, cloudDataset, cloudSessions, cloudChat] = await Promise.all([
-          loadCloudContextDocs(uid),
-          loadCloudDatasetEntries(uid),
-          loadCloudSessions(uid),
-          loadCloudChatMessages(uid),
-        ]);
-        if (cancelled) return;
-
-        if (cloudCtx.resume) {
-          setResume(cloudCtx.resume);
-          void saveResumeProfile(cloudCtx.resume, uid);
-        }
-        if (cloudCtx.jobDescription) {
-          setJobDescription(cloudCtx.jobDescription);
-          void saveJobDescription(cloudCtx.jobDescription, uid);
-        }
-        if (cloudCtx.consultingBrief) {
-          setConsultingBrief(cloudCtx.consultingBrief);
-          void saveConsultingBrief(cloudCtx.consultingBrief, uid);
-        }
-        if (cloudCtx.overlaySettings) {
-          const mergedSettings = { ...DEFAULT_OVERLAY_SETTINGS, ...cloudCtx.overlaySettings };
-          setOverlaySettings(mergedSettings);
-          void saveOverlaySettings(mergedSettings, uid);
-        }
-
-        if (cloudDataset.length > 0 || localDataset.length === 0) {
-          setDatasetEntries(cloudDataset);
-          void saveDatasetEntries(cloudDataset, uid);
-        }
-        if (cloudSessions.length > 0 || localSessions.length === 0) {
-          setSessions(cloudSessions);
-          void saveSessions(cloudSessions, uid);
-        }
-        if (cloudChat.length > 0 || localChat.length === 0) {
-          setChatMessages(cloudChat);
-          void saveChatHistory(cloudChat, uid);
-        }
-
-        if (!accountStatus.migratedLocalVault) {
-          const legacy = await inspectLegacyAnonymousVault();
-          if (!cancelled && legacy) {
-            setLegacySnapshot(legacy);
-          }
-        }
-      } catch (err) {
-        if (!cancelled) {
-          setErrorNotice(
-            err instanceof Error
-              ? err.message
-              : 'Unable to sync your private cloud vault right now.'
-          );
-        }
-      }
-    })();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [authUser]);
+  // Hydrate UID-scoped IndexedDB immediately, then reconcile with the Firestore vault.
+  useVaultSync(authUser, {
+    setResume,
+    setJobDescription,
+    setConsultingBrief,
+    setDatasetEntries,
+    setSessions,
+    setChatMessages,
+    setOverlaySettings,
+    setLegacySnapshot,
+    setErrorNotice,
+  });
 
   const handleSignIn = useCallback(async () => {
     setIsSigningIn(true);
