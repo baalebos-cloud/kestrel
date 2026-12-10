@@ -8,11 +8,13 @@ import {
   signOut,
   type User,
 } from 'firebase/auth';
-import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 
-const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+// Firestore is deliberately NOT initialised here: it is the largest dependency in the
+// bundle and is only needed after sign-in, so it lives in utils/firestoreVault.ts,
+// which App loads on demand through utils/cloudVault.ts.
+export const firebaseApp = initializeApp(firebaseConfig);
+const app = firebaseApp;
 export const auth = getAuth(app);
 
 export const googleProvider = new GoogleAuthProvider();
@@ -72,21 +74,6 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
-export async function testConnection(): Promise<boolean> {
-  try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
-    return true;
-  } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration (client is offline).');
-      return false;
-    }
-    // Permission-denied or not-found confirms the Firestore server responded
-    return true;
-  }
-}
-
-void testConnection();
 
 export async function signInWithGooglePopup(): Promise<User> {
   const result = await signInWithPopup(auth, googleProvider);

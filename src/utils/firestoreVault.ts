@@ -11,10 +11,12 @@ import {
   Timestamp,
   updateDoc,
   where,
+  getFirestore,
   writeBatch,
 } from 'firebase/firestore';
 import type { User } from 'firebase/auth';
-import { auth, db, handleFirestoreError, OperationType } from '../firebase';
+import { auth, firebaseApp, handleFirestoreError, OperationType } from '../firebase';
+import firebaseConfig from '../../firebase-applet-config.json';
 import type {
   ChatMessage,
   ConsultingBrief,
@@ -30,6 +32,8 @@ import {
   sanitizeResumeProfile,
 } from './profileSanitizer';
 import { sanitizeDatasetEntry } from './personalDataset';
+
+const db = getFirestore(firebaseApp, firebaseConfig.firestoreDatabaseId);
 
 function stripUndefinedDeep<T>(value: T): T {
   if (Array.isArray(value)) {

@@ -1,5 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { auth } from '../firebase';
+import { startPcmCapture, type PcmCaptureHandle } from '../audio/pcmCapture';
+import { createFrameBatchedStore } from '../utils/frameBatchedStore';
+
+/** Max audio buffered while the socket authenticates (~3 s of 100 ms chunks). */
+const MAX_PENDING_FRAMES = 30;
+
+/** Mic RMS → 0..1 meter value (speech RMS is typically < 0.15). */
+function levelFromRms(rms: number): number {
+  return Math.min(1, rms * 6);
+}
 
 export type AudioSourceKind = 'mic' | 'tab';
 
@@ -53,48 +63,6 @@ async function sendAuthFrame(ws: WebSocket): Promise<void> {
   }
 }
 
-function float32ToInt16Base64(float32: Float32Array): string {
-  const int16 = new Int16Array(float32.length);
-  for (let i = 0; i < float32.length; i++) {
-    const s = Math.max(-1, Math.min(1, float32[i]));
-    int16[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
-  }
-  const bytes = new Uint8Array(int16.buffer);
-  let binary = '';
-  for (let i = 0; i < bytes.byteLength; i++) {
-    binary += String.fromCharCode(bytes[i]);
-  }
-  return btoa(binary);
-}
-
-function downsampleBuffer(
-  buffer: Float32Array,
-  inputRate: number,
-  targetRate: number
-): Float32Array {
-  if (inputRate === targetRate || inputRate <= targetRate) {
-    return buffer;
-  }
-  const ratio = inputRate / targetRate;
-  const newLength = Math.round(buffer.length / ratio);
-  const result = new Float32Array(newLength);
-  let offsetResult = 0;
-  let offsetBuffer = 0;
-  while (offsetResult < result.length) {
-    const nextOffsetBuffer = Math.round((offsetResult + 1) * ratio);
-    let accum = 0;
-    let count = 0;
-    for (let i = offsetBuffer; i < nextOffsetBuffer && i < buffer.length; i++) {
-      accum += buffer[i];
-      count++;
-    }
-    result[offsetResult] = count > 0 ? accum / count : 0;
-    offsetResult++;
-    offsetBuffer = nextOffsetBuffer;
-  }
-  return result;
-}
-
 function base64PcmToFloat32(base64: string): Float32Array {
   const binary = atob(base64);
   const len = binary.length;
@@ -123,12 +91,13 @@ export function useLiveTranscription({
 }: UseLiveTranscriptionOptions) {
   const [isListening, setIsListening] = useState(false);
   const [audioSource, setAudioSource] = useState<AudioSourceKind>('mic');
-  const [inputLevel, setInputLevel] = useState(0);
+  // Updated ~10x/s; kept out of React state so only the meter re-renders.
+  const [inputLevelStore] = useState(() => createFrameBatchedStore(0));
 
   const wsRef = useRef<WebSocket | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
-  const processorRef = useRef<ScriptProcessorNode | null>(null);
+  const captureRef = useRef<PcmCaptureHandle | null>(null);
 
   const interimCbRef = useRef(onInterimText);
   const finalCbRef = useRef(onFinalText);
@@ -138,12 +107,8 @@ export function useLiveTranscription({
   errCbRef.current = onError;
 
   const stopListening = useCallback(() => {
-    try {
-      processorRef.current?.disconnect();
-    } catch {
-      // ignore
-    }
-    processorRef.current = null;
+    captureRef.current?.stop();
+    captureRef.current = null;
 
     try {
       audioCtxRef.current?.close();
@@ -166,9 +131,9 @@ export function useLiveTranscription({
       wsRef.current = null;
     }
 
-    setInputLevel(0);
+    inputLevelStore.setNow(0);
     setIsListening(false);
-  }, []);
+  }, [inputLevelStore]);
 
   const startListening = useCallback(
     async (kind: AudioSourceKind) => {
@@ -222,38 +187,28 @@ export function useLiveTranscription({
         };
 
         let socketReady = false;
-        const pendingFrames: string[] = [];
+        const pendingFrames: ArrayBuffer[] = [];
 
         if (audioCtx.state === 'suspended') {
           await audioCtx.resume();
         }
         const ctx = audioCtx;
-        const source = ctx.createMediaStreamSource(stream);
-        const processor = ctx.createScriptProcessor(4096, 1, 1);
-        processorRef.current = processor;
-
-        source.connect(processor);
-        processor.connect(ctx.destination);
-
-        processor.onaudioprocess = (event) => {
-          const rawChannel = event.inputBuffer.getChannelData(0);
-          // Capture at the device's native rate (Safari is unreliable with forced
-          // 16 kHz contexts) and downsample to the 16 kHz PCM the model expects.
-          const channel = downsampleBuffer(rawChannel, ctx.sampleRate, 16000);
-          let sum = 0;
-          for (let i = 0; i < channel.length; i++) {
-            sum += channel[i] * channel[i];
+        // Raw 16-bit PCM is sent as binary frames (no base64/JSON overhead).
+        const capture = await startPcmCapture(ctx, stream, (pcm, rms) => {
+          inputLevelStore.set(levelFromRms(rms));
+          const socket = wsRef.current;
+          if (socketReady && socket?.readyState === WebSocket.OPEN) {
+            socket.send(pcm);
+          } else if (!socketReady && pendingFrames.length < MAX_PENDING_FRAMES) {
+            pendingFrames.push(pcm);
           }
-          const rms = Math.min(1, Math.sqrt(sum / channel.length) * 6);
-          setInputLevel(rms);
-
-          const base64 = float32ToInt16Base64(channel);
-          if (wsRef.current?.readyState === WebSocket.OPEN && socketReady) {
-            wsRef.current.send(JSON.stringify({ audio: base64 }));
-          } else if (!socketReady && pendingFrames.length < 12) {
-            pendingFrames.push(base64);
-          }
-        };
+        });
+        if (audioCtxRef.current !== ctx) {
+          // Stopped while the capture module was loading.
+          capture.stop();
+          return;
+        }
+        captureRef.current = capture;
 
         ws.onmessage = (msgEvent) => {
           try {
@@ -266,7 +221,7 @@ export function useLiveTranscription({
               socketReady = true;
               while (pendingFrames.length > 0 && ws.readyState === WebSocket.OPEN) {
                 const frame = pendingFrames.shift();
-                if (frame) ws.send(JSON.stringify({ audio: frame }));
+                if (frame) ws.send(frame);
               }
             } else if (data.type === 'interim' && data.text) {
               interimCbRef.current(data.text);
@@ -309,7 +264,7 @@ export function useLiveTranscription({
   return {
     isListening,
     audioSource,
-    inputLevel,
+    inputLevelStore,
     startListening,
     stopListening,
   };
@@ -327,7 +282,7 @@ export function useLiveVoiceCoach(options: {
   const streamRef = useRef<MediaStream | null>(null);
   const inputCtxRef = useRef<AudioContext | null>(null);
   const outputCtxRef = useRef<AudioContext | null>(null);
-  const processorRef = useRef<ScriptProcessorNode | null>(null);
+  const captureRef = useRef<PcmCaptureHandle | null>(null);
   const nextStartTimeRef = useRef<number>(0);
 
   const inCb = useRef(options.onInputTranscript);
@@ -338,12 +293,8 @@ export function useLiveVoiceCoach(options: {
   errCb.current = options.onError;
 
   const stop = useCallback(() => {
-    try {
-      processorRef.current?.disconnect();
-    } catch {
-      // ignore
-    }
-    processorRef.current = null;
+    captureRef.current?.stop();
+    captureRef.current = null;
 
     try {
       inputCtxRef.current?.close();
@@ -407,24 +358,18 @@ export function useLiveVoiceCoach(options: {
         void sendAuthFrame(ws);
       };
 
-      const source = inputCtx.createMediaStreamSource(stream);
-      const processor = inputCtx.createScriptProcessor(4096, 1, 1);
-      processorRef.current = processor;
-      source.connect(processor);
-      processor.connect(inputCtx.destination);
-
-      processor.onaudioprocess = (event) => {
+      const capture = await startPcmCapture(inputCtx, stream, (pcm) => {
         // Audio is only sent after the server has authenticated and opened the session.
-        if (sessionReady && wsRef.current?.readyState === WebSocket.OPEN) {
-          const downsampled = downsampleBuffer(
-            event.inputBuffer.getChannelData(0),
-            inputCtx.sampleRate,
-            16000
-          );
-          const base64 = float32ToInt16Base64(downsampled);
-          wsRef.current.send(JSON.stringify({ audio: base64 }));
+        const socket = wsRef.current;
+        if (sessionReady && socket?.readyState === WebSocket.OPEN) {
+          socket.send(pcm);
         }
-      };
+      });
+      if (inputCtxRef.current !== inputCtx) {
+        capture.stop();
+        return;
+      }
+      captureRef.current = capture;
 
       ws.onmessage = (event) => {
         try {

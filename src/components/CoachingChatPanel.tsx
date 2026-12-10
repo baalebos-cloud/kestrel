@@ -8,7 +8,7 @@ import type {
   PersonalDatasetEntry,
   ResumeProfile,
 } from '../types';
-import { getAuthHeaders } from '../firebase';
+import { datasetSync } from '../utils/datasetSyncInstance';
 import { useLiveVoiceCoach } from '../hooks/useAudioPipeline';
 
 interface CoachingChatPanelProps {
@@ -120,21 +120,20 @@ export const CoachingChatPanel: React.FC<CoachingChatPanelProps> = ({
     try {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), deepThinking ? 26000 : 18000);
-      const res = await fetch('/api/interview/chat', {
-        method: 'POST',
-        headers: await getAuthHeaders({ 'Content-Type': 'application/json' }),
-        signal: controller.signal,
-        body: JSON.stringify({
+      const res = await datasetSync.postWithDataset(
+        '/api/interview/chat',
+        {
           history: priorHistory.map((m) => ({ role: m.role, text: m.text })),
           message: trimmed,
           resume,
           jobDescription,
           engagementType,
           consultingBrief,
-          datasetEntries,
           deepThinking,
-        }),
-      });
+        },
+        datasetEntries,
+        { signal: controller.signal }
+      );
       clearTimeout(timeoutId);
       const data = await res.json();
       if (!res.ok) {

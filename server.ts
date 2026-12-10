@@ -58,11 +58,17 @@ import { extractPdfTextFromBase64 } from './src/utils/pdfExtractor.ts';
 import { resolveAuthPolicy, type AuthPolicy } from './server/authPolicy.ts';
 import {
   MemoryTokenBucketStore,
+  principalKey,
   rateLimit,
   scaledRule,
   type RateLimitRule,
 } from './server/rateLimiter.ts';
 import { readTextCapped, safeFetch, UnsafeUrlError } from './server/safeFetch.ts';
+import { DatasetContextCache } from './server/datasetCache.ts';
+import {
+  EMPTY_DATASET_FINGERPRINT,
+  isDatasetFingerprint,
+} from './src/utils/datasetFingerprint.ts';
 import {
   ConcurrentSessionRegistry,
   isAllowedOrigin,
@@ -234,7 +240,8 @@ async function embedQueryFastForRetrieval(
 async function retrieveDatasetContextForPrompt(opts: {
   question: string;
   categoryHint?: QuestionCategory;
-  rawDatasetEntries?: unknown[];
+  /** Already-sanitised entries (from the dataset cache or sanitiseDatasetPayload). */
+  entries: PersonalDatasetEntry[];
   hasCandidateResume?: boolean;
   topK?: number;
 }): Promise<{
@@ -242,13 +249,10 @@ async function retrieveDatasetContextForPrompt(opts: {
   citations: DatasetCitation[];
   promptBlock: string;
 }> {
-  const rawList = Array.isArray(opts.rawDatasetEntries) ? opts.rawDatasetEntries.slice(0, 250) : [];
-  if (rawList.length === 0) {
+  const allEntries = opts.entries;
+  if (allEntries.length === 0) {
     return { matches: [], citations: [], promptBlock: '' };
   }
-  const allEntries = rawList
-    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
-    .map((item) => sanitizeDatasetEntry(item));
 
   const nonSampleEntries = allEntries.filter((e) => !isSampleDatasetEntry(e));
   const safeEntries =
@@ -278,6 +282,46 @@ async function retrieveDatasetContextForPrompt(opts: {
     citations: matches.map((m) => m.citation),
     promptBlock: formatGroundedDatasetPromptBlock(matches),
   };
+}
+
+const MAX_DATASET_ENTRIES = 250;
+
+function sanitiseDatasetPayload(raw: unknown): PersonalDatasetEntry[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .slice(0, MAX_DATASET_ENTRIES)
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item) => sanitizeDatasetEntry(item));
+}
+
+const datasetCache = new DatasetContextCache({
+  maxBytes: (Number.parseInt(process.env.DATASET_CACHE_MAX_MB || '', 10) || 256) * 1024 * 1024,
+});
+setInterval(() => datasetCache.sweep(), 10 * 60_000).unref();
+
+const DATASET_RESYNC_RESPONSE = {
+  error: 'Personal dataset context needs to be re-synced.',
+  code: 'DATASET_RESYNC_REQUIRED',
+} as const;
+
+/**
+ * Resolves the dataset for an AI request. Clients send `datasetFingerprint`
+ * (cached copy) or, for backward compatibility, the full `datasetEntries`.
+ * Returns null when the fingerprint is not cached here: respond 409 so the
+ * client re-uploads once and retries.
+ */
+function resolveRequestDataset(
+  req: express.Request,
+  body: { datasetEntries?: unknown; datasetFingerprint?: unknown }
+): PersonalDatasetEntry[] | null {
+  if (Array.isArray(body.datasetEntries)) {
+    return sanitiseDatasetPayload(body.datasetEntries);
+  }
+  const fingerprint = body.datasetFingerprint;
+  if (!isDatasetFingerprint(fingerprint) || fingerprint === EMPTY_DATASET_FINGERPRINT) {
+    return [];
+  }
+  return datasetCache.get(principalKey(req), fingerprint) ?? null;
 }
 
 function hasGeminiKey(): boolean {
@@ -888,6 +932,7 @@ async function createApp() {
       '/api/interview/chat',
       '/api/interview/audit',
       '/api/dataset/embed',
+      '/api/dataset/context',
       '/api/resume/import-links',
       '/api/consulting/prep',
     ],
@@ -932,6 +977,7 @@ async function createApp() {
     [['/api/interview/audit'], 'audit', perMinute(30)],
     [['/api/interview/chat'], 'chat', perMinute(20)],
     [['/api/dataset/embed'], 'embed', perMinute(20)],
+    [['/api/dataset/context'], 'dataset-sync', perMinute(30)],
     [['/api/resume'], 'resume', perMinute(10)],
     [['/api/job'], 'job', perMinute(10)],
     [['/api/consulting'], 'consulting', perMinute(10)],
@@ -944,6 +990,32 @@ async function createApp() {
   for (const [paths, name, rule] of routeBudgets) {
     app.use(paths, rateLimit(rateLimitStore, name, rule));
   }
+
+  // Personal dataset context sync: uploaded once per change, then referenced by
+  // fingerprint from answer/chat requests instead of re-sent with every question.
+  app.put('/api/dataset/context', (req, res) => {
+    const { fingerprint, entries } = (req.body || {}) as {
+      fingerprint?: unknown;
+      entries?: unknown;
+    };
+    if (!isDatasetFingerprint(fingerprint) || !Array.isArray(entries)) {
+      res.status(400).json({ error: 'A dataset fingerprint and entries array are required.' });
+      return;
+    }
+    if (entries.length > MAX_DATASET_ENTRIES) {
+      res.status(413).json({ error: `At most ${MAX_DATASET_ENTRIES} dataset entries can be synced.` });
+      return;
+    }
+    const principal = principalKey(req);
+    if (fingerprint === EMPTY_DATASET_FINGERPRINT || entries.length === 0) {
+      datasetCache.delete(principal);
+      res.json({ fingerprint: EMPTY_DATASET_FINGERPRINT, count: 0 });
+      return;
+    }
+    const sanitised = sanitiseDatasetPayload(entries);
+    datasetCache.put(principal, fingerprint, sanitised);
+    res.json({ fingerprint, count: sanitised.length });
+  });
 
   // 0. Personal Dataset Batch Vectorization via gemini-embedding-2
   app.post('/api/dataset/embed', async (req, res) => {
@@ -1934,7 +2006,6 @@ function safeParseJsonServer<T>(raw: string | undefined, fallback: T): T {
         engagementType = 'interview',
         consultingBrief = null,
         jobDescription = null,
-        datasetEntries = [],
       } = req.body as {
         question?: string;
         mode?: string;
@@ -1944,11 +2015,15 @@ function safeParseJsonServer<T>(raw: string | undefined, fallback: T): T {
         engagementType?: EngagementType;
         consultingBrief?: Partial<ConsultingBrief> | null;
         jobDescription?: Partial<JobDescriptionProfile> | null;
-        datasetEntries?: unknown[];
       };
 
       if (!question || !question.trim()) {
         res.status(400).json({ error: 'Question text is required.' });
+        return;
+      }
+      const datasetEntries = resolveRequestDataset(req, req.body);
+      if (!datasetEntries) {
+        res.status(409).json(DATASET_RESYNC_RESPONSE);
         return;
       }
 
@@ -1971,7 +2046,7 @@ function safeParseJsonServer<T>(raw: string | undefined, fallback: T): T {
       const datasetRetrieval = await retrieveDatasetContextForPrompt({
         question,
         categoryHint: resolvedCategory,
-        rawDatasetEntries: datasetEntries,
+        entries: datasetEntries,
         hasCandidateResume,
         topK: 4,
       });
@@ -2110,7 +2185,6 @@ ${categoryInstructions}`;
       engagementType = 'interview',
       consultingBrief = null,
       jobDescription = null,
-      datasetEntries = [],
       strictReground = false,
     } = req.body as {
       question?: string;
@@ -2121,12 +2195,17 @@ ${categoryInstructions}`;
       engagementType?: EngagementType;
       consultingBrief?: Partial<ConsultingBrief> | null;
       jobDescription?: Partial<JobDescriptionProfile> | null;
-      datasetEntries?: unknown[];
       strictReground?: boolean;
     };
 
     if (!question || !question.trim()) {
       res.status(400).json({ error: 'Question text is required.' });
+      return;
+    }
+    // Resolve before switching to SSE so a cache miss can still answer 409.
+    const datasetEntries = resolveRequestDataset(req, req.body);
+    if (!datasetEntries) {
+      res.status(409).json(DATASET_RESYNC_RESPONSE);
       return;
     }
 
@@ -2178,7 +2257,7 @@ ${categoryInstructions}`;
       const datasetRetrieval = await retrieveDatasetContextForPrompt({
         question,
         categoryHint: resolvedCategory,
-        rawDatasetEntries: datasetEntries,
+        entries: datasetEntries,
         hasCandidateResume,
         topK: 4,
       });
@@ -2652,7 +2731,6 @@ ${META_MARKER}
         engagementType = 'interview',
         consultingBrief = null,
         jobDescription = null,
-        datasetEntries = [],
       } = req.body as {
         history?: Array<{ role: 'user' | 'assistant'; text: string }>;
         message?: string;
@@ -2661,11 +2739,15 @@ ${META_MARKER}
         engagementType?: EngagementType;
         consultingBrief?: Partial<ConsultingBrief> | null;
         jobDescription?: Partial<JobDescriptionProfile> | null;
-        datasetEntries?: unknown[];
       };
 
       if (!message || !message.trim()) {
         res.status(400).json({ error: 'Message is required.' });
+        return;
+      }
+      const datasetEntries = resolveRequestDataset(req, req.body);
+      if (!datasetEntries) {
+        res.status(409).json(DATASET_RESYNC_RESPONSE);
         return;
       }
 
@@ -2683,7 +2765,7 @@ ${META_MARKER}
       const jdBlock = !isConsulting ? buildJobDescriptionContextBlock(jobDescription) : '';
       const datasetRetrieval = await retrieveDatasetContextForPrompt({
         question: message,
-        rawDatasetEntries: datasetEntries,
+        entries: datasetEntries,
         hasCandidateResume,
         topK: 3,
       });
@@ -2993,7 +3075,7 @@ ${META_MARKER}
     armIdleTimer();
 
     const rateGuard = new MessageRateGuard(wsLimits.maxMessagesPerSecond);
-    clientWs.on('message', (rawData) => {
+    clientWs.on('message', (rawData, isBinary) => {
       armIdleTimer();
       if (!rateGuard.allow()) {
         sendJson(clientWs, { type: 'error', message: 'Audio stream rate exceeded.' });
@@ -3001,6 +3083,20 @@ ${META_MARKER}
         return;
       }
       if (!session) return;
+      if (isBinary) {
+        // Binary frames are raw 16-bit little-endian PCM @ 16 kHz from the capture worklet.
+        const pcm = Buffer.isBuffer(rawData)
+          ? rawData
+          : Array.isArray(rawData)
+          ? Buffer.concat(rawData)
+          : Buffer.from(rawData);
+        if (pcm.length === 0 || pcm.length % 2 !== 0) return;
+        session.sendRealtimeInput({
+          audio: { data: pcm.toString('base64'), mimeType: 'audio/pcm;rate=16000' },
+        });
+        return;
+      }
+      // Legacy JSON frames ({ audio: base64 } / { text }) from older cached clients.
       try {
         const msg = JSON.parse(rawData.toString()) as {
           audio?: unknown;

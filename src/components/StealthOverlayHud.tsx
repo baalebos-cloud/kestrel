@@ -20,14 +20,78 @@ import {
   formatShortcutFromEvent,
 } from '../utils/shortcutMatcher';
 import { ArchitectureDiagramView } from './ArchitectureDiagramView';
+import type { ValueStore } from '../utils/frameBatchedStore';
+import { useStoreValue } from '../hooks/useStoreValue';
+
+/*
+ * Leaf components that subscribe to the high-frequency stores. Only these
+ * re-render per streamed token / interim transcript, not the whole HUD.
+ */
+const StreamingStatusLabel = React.memo(function StreamingStatusLabel({
+  store,
+}: {
+  store: ValueStore<string>;
+}) {
+  const text = useStoreValue(store);
+  return <>{text.trim() ? 'Streaming live' : 'Drafting opener...'}</>;
+});
+
+const StreamingAnswerBody = React.memo(function StreamingAnswerBody({
+  store,
+  engagementType,
+  fontSize,
+}: {
+  store: ValueStore<string>;
+  engagementType: EngagementType;
+  fontSize: number;
+}) {
+  const liveText = useStoreValue(store);
+  const heading = engagementType === 'consulting' ? 'Advisory Guidance' : 'Professional Answer';
+  if (!liveText.trim()) {
+    return (
+      <div className="space-y-2.5 pt-1" aria-live="polite">
+        <p className="text-[11px] font-medium uppercase tracking-wider text-slate-400">{heading}</p>
+        <div className="h-4 w-2/3 animate-pulse rounded bg-slate-800" />
+        <div className="h-4 w-full animate-pulse rounded bg-slate-800" />
+        <div className="h-4 w-5/6 animate-pulse rounded bg-slate-800" />
+      </div>
+    );
+  }
+  return (
+    <div className="space-y-2 pt-1" aria-live="polite">
+      <p className="text-[11px] font-medium uppercase tracking-wider text-slate-400">{heading}</p>
+      <div
+        style={{ fontSize: `${fontSize}px` }}
+        className="leading-relaxed text-[#F8FAFC] max-w-[72ch]"
+      >
+        {liveText}
+        <span className="ml-1 inline-block h-4 w-1.5 align-middle bg-sky-400 animate-pulse" />
+      </div>
+      <p className="text-[11px] text-slate-400">Loading key anchor cues and supporting details...</p>
+    </div>
+  );
+});
+
+const HearingPreview = React.memo(function HearingPreview({
+  store,
+  fallback,
+}: {
+  store: ValueStore<string>;
+  fallback: string;
+}) {
+  const preview = useStoreValue(store).trim();
+  return <>{preview ? `Hearing: "${preview}"` : fallback}</>;
+});
 
 interface StealthOverlayHudProps {
   answer: CoachingAnswer | null;
   activeQuestion?: string | null;
-  streamingText?: string;
+  /** Streamed answer text; subscribed to by leaf components only. */
+  streamingTextStore: ValueStore<string>;
   isGenerating: boolean;
   isListening?: boolean;
-  liveTranscriptPreview?: string;
+  /** Interim (not yet final) transcript text. */
+  interimTextStore: ValueStore<string>;
   settings: OverlaySettings;
   engagementType?: EngagementType;
   onUpdateSettings: (patch: Partial<OverlaySettings>) => void;
@@ -36,13 +100,13 @@ interface StealthOverlayHudProps {
   onRecordingShortcutChange?: (recording: boolean) => void;
 }
 
-export const StealthOverlayHud: React.FC<StealthOverlayHudProps> = ({
+const StealthOverlayHudInner: React.FC<StealthOverlayHudProps> = ({
   answer,
   activeQuestion = null,
-  streamingText = '',
+  streamingTextStore,
   isGenerating,
   isListening = false,
-  liveTranscriptPreview = '',
+  interimTextStore,
   settings,
   engagementType = 'interview',
   onUpdateSettings,
@@ -237,7 +301,7 @@ export const StealthOverlayHud: React.FC<StealthOverlayHudProps> = ({
             <>
               <span aria-hidden="true">·</span>
               <span className="text-sky-400 whitespace-nowrap">
-                {streamingText.trim() ? 'Streaming live' : 'Drafting opener...'}
+                <StreamingStatusLabel store={streamingTextStore} />
               </span>
             </>
           )}
@@ -448,11 +512,17 @@ export const StealthOverlayHud: React.FC<StealthOverlayHudProps> = ({
                     : 'Ready for live interviewer audio or manual question prompt'}
                 </p>
                 <p className="mt-1 text-xs text-slate-400">
-                  {isListening && liveTranscriptPreview.trim()
-                    ? `Hearing: "${liveTranscriptPreview.trim()}"`
-                    : engagementType === 'consulting'
-                    ? 'Client questions appear here first, followed automatically by NDA-safe advisory talking points.'
-                    : 'Once a question is heard, it appears here first, followed automatically by your professional read-aloud answer.'}
+                  {(() => {
+                    const idleHint =
+                      engagementType === 'consulting'
+                        ? 'Client questions appear here first, followed automatically by NDA-safe advisory talking points.'
+                        : 'Once a question is heard, it appears here first, followed automatically by your professional read-aloud answer.';
+                    return isListening ? (
+                      <HearingPreview store={interimTextStore} fallback={idleHint} />
+                    ) : (
+                      idleHint
+                    );
+                  })()}
                 </p>
               </div>
             );
@@ -486,33 +556,12 @@ export const StealthOverlayHud: React.FC<StealthOverlayHudProps> = ({
               )}
 
               {/* 2. Followed by the Professional Answer */}
-              {isGenerating && !streamingText.trim() && (
-                <div className="space-y-2.5 pt-1" aria-live="polite">
-                  <p className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
-                    {engagementType === 'consulting' ? 'Advisory Guidance' : 'Professional Answer'}
-                  </p>
-                  <div className="h-4 w-2/3 animate-pulse rounded bg-slate-800" />
-                  <div className="h-4 w-full animate-pulse rounded bg-slate-800" />
-                  <div className="h-4 w-5/6 animate-pulse rounded bg-slate-800" />
-                </div>
-              )}
-
-              {isGenerating && streamingText.trim() && (
-                <div className="space-y-2 pt-1" aria-live="polite">
-                  <p className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
-                    {engagementType === 'consulting' ? 'Advisory Guidance' : 'Professional Answer'}
-                  </p>
-                  <div
-                    style={{ fontSize: `${settings.fontSize}px` }}
-                    className="leading-relaxed text-[#F8FAFC] max-w-[72ch]"
-                  >
-                    {streamingText}
-                    <span className="ml-1 inline-block h-4 w-1.5 align-middle bg-sky-400 animate-pulse" />
-                  </div>
-                  <p className="text-[11px] text-slate-400">
-                    Loading key anchor cues and supporting details...
-                  </p>
-                </div>
+              {isGenerating && (
+                <StreamingAnswerBody
+                  store={streamingTextStore}
+                  engagementType={engagementType}
+                  fontSize={settings.fontSize}
+                />
               )}
 
               {!isGenerating && answer && (
@@ -754,3 +803,6 @@ export const StealthOverlayHud: React.FC<StealthOverlayHudProps> = ({
     </section>
   );
 };
+
+/** Memoised: re-renders only when answer/settings/status props change. */
+export const StealthOverlayHud = React.memo(StealthOverlayHudInner);
