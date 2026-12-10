@@ -1,3 +1,4 @@
+import { logger } from './logger.ts';
 import fs from 'fs';
 import express from 'express';
 import path from 'path';
@@ -26,7 +27,10 @@ export function getAdminAuthInstance(): AdminAuth | null {
     cachedAdminAuth = getAdminAuth(app);
     return cachedAdminAuth;
   } catch (err) {
-    console.error('Firebase Admin initialisation failed:', err instanceof Error ? err.message : err);
+    logger.error(
+      { event: 'firebase_admin_init_failed', detail: err instanceof Error ? err.message : String(err) },
+      'Firebase Admin initialisation failed'
+    );
     cachedAdminAuth = null;
     return null;
   }

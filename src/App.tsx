@@ -243,12 +243,14 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [authUser, datasetEntries, isOnline]);
 
-  // Fetch provider readiness once on boot
+  // Provider readiness (authenticated: key presence is not public information).
   useEffect(() => {
+    if (!authUser) return;
+    let cancelled = false;
     void (async () => {
       try {
-        const res = await fetch('/api/health');
-        if (!res.ok) return;
+        const res = await fetch('/api/capabilities', { headers: await getAuthHeaders() });
+        if (!res.ok || cancelled) return;
         const data = (await res.json()) as {
           hasKey?: boolean;
           hasGroqKey?: boolean;
@@ -263,7 +265,10 @@ export default function App() {
         // Keep default status label silently
       }
     })();
-  }, []);
+    return () => {
+      cancelled = true;
+    };
+  }, [authUser]);
 
   // Hydrate UID-scoped IndexedDB immediately, then reconcile with the Firestore vault.
   useVaultSync(authUser, {

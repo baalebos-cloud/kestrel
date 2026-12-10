@@ -1,3 +1,5 @@
+import { failoverReason, recordGeminiUsage } from './telemetry.ts';
+import { providerFailovers } from '../metrics.ts';
 import { ProviderCooldownError, ProviderEmptyResponseError, ProviderNotConfiguredError } from '../../src/utils/providerErrors.ts';
 import { config, MODELS } from '../config.ts';
 import { GoogleGenAI } from '@google/genai';
@@ -98,6 +100,8 @@ export async function runTextWithGeminiOrFallback(opts: {
   maxTokens?: number;
   fallbackTimeoutMs?: number;
   externalSignal?: AbortSignal;
+  /** Route label for failover metrics. */
+  metricRoute?: string;
 }): Promise<{ text: string; modelUsed: string }> {
   const fallbackProviders = getConfiguredFallbackProviders();
   const hasExternalFallback = fallbackProviders.length > 0;
@@ -111,6 +115,7 @@ export async function runTextWithGeminiOrFallback(opts: {
     try {
       const { result, modelUsed } = await opts.geminiFn();
       const text = (result.text || '').trim();
+      recordGeminiUsage(modelUsed, result);
       if (text) {
         geminiCooldown.recordPrimarySuccess();
         return { text, modelUsed };
@@ -143,6 +148,7 @@ export async function runTextWithGeminiOrFallback(opts: {
         ? [{ role: 'user', content: resolvedPrompt }]
         : [];
     if (msgs.length > 0) {
+      providerFailovers.inc({ route: opts.metricRoute ?? 'text', reason: failoverReason(lastGeminiErr) });
       const fb = await completeWithOpenAiCompatibleFallback({
         systemInstruction: opts.systemInstruction,
         messages: msgs,

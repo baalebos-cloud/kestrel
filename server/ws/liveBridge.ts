@@ -1,3 +1,5 @@
+import { drainer } from '../lifecycle.ts';
+import { liveSessionsActive } from '../metrics.ts';
 import { MODELS } from '../config.ts';
 import http from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
@@ -32,7 +34,7 @@ export function attachLiveBridge(server: http.Server): void {
     if (pathname !== '/ws/live' && pathname !== '/ws/transcribe') {
       return; // Leave other upgrades (e.g. Vite HMR in development) untouched.
     }
-    if (getAuthPolicy().mode === 'unavailable') {
+    if (getAuthPolicy().mode === 'unavailable' || drainer.draining) {
       rejectUpgrade(socket, '503 Service Unavailable');
       return;
     }
@@ -161,9 +163,20 @@ export function attachLiveBridge(server: http.Server): void {
     let idleTimer: ReturnType<typeof setTimeout> | undefined;
     let isAlive = true;
 
+    const sessionKind = isTranscribeOnly ? 'transcribe' : 'live';
+    let countedAsActive = false;
+    // Live sessions can last 90 minutes, so a drain closes them at once with
+    // 1012 (Service Restart) and the client reconnects to a healthy instance.
+    let releaseDrain: () => void = () => {};
+
     const shutdown = (code: number, reason: string) => {
       if (closed) return;
       closed = true;
+      releaseDrain();
+      if (countedAsActive) {
+        countedAsActive = false;
+        liveSessionsActive.dec({ kind: sessionKind });
+      }
       timers.forEach((t) => clearTimeout(t));
       clearTimeout(idleTimer);
       clearInterval(heartbeat);
@@ -178,6 +191,14 @@ export function attachLiveBridge(server: http.Server): void {
         clientWs.close(code, reason.slice(0, 120));
       }
     };
+
+    releaseDrain = drainer.register({
+      immediate: true,
+      close: () => {
+        sendJson(clientWs, { type: 'error', message: 'Server is restarting. Reconnecting...', code: 'SERVER_RESTARTING' });
+        shutdown(1012, 'Service restart');
+      },
+    });
 
     const armIdleTimer = () => {
       clearTimeout(idleTimer);
@@ -295,6 +316,8 @@ export function attachLiveBridge(server: http.Server): void {
         return;
       }
       session = opened;
+      countedAsActive = true;
+      liveSessionsActive.inc({ kind: sessionKind });
       sendJson(clientWs, {
         type: 'ready',
         model: isTranscribeOnly ? MODELS.transcribeLive : MODELS.live,

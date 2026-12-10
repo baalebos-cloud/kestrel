@@ -100,6 +100,7 @@ export function registerResumeRoutes(app: Express): void {
 
       try {
         const llmResult = await runTextWithGeminiOrFallback({
+          metricRoute: 'resume/parse',
           geminiFn: () => {
             const ai = getAiClient();
             return withModelFailover(
@@ -378,6 +379,7 @@ export function registerResumeRoutes(app: Express): void {
       let finalModelUsed = 'local-heuristic';
       try {
         const llmOut = await runTextWithGeminiOrFallback({
+          metricRoute: 'resume/import-links',
           geminiFn: () => {
             const ai = getAiClient();
             return withModelFailover(

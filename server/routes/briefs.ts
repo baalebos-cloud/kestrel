@@ -59,6 +59,7 @@ Rules:
 
       const hasExternalFallback = getConfiguredFallbackProviders().length > 0;
       const { text: rawPrepText, modelUsed } = await runTextWithGeminiOrFallback({
+        metricRoute: 'consulting/prep',
         geminiFn: () => {
           const ai = getAiClient();
           return withModelFailover(
@@ -234,6 +235,7 @@ Rules:
       const hasExternalFallback = getConfiguredFallbackProviders().length > 0;
       let extractedPdfText = '';
       const { text: rawJdText, modelUsed } = await runTextWithGeminiOrFallback({
+        metricRoute: 'job/parse',
         geminiFn: () => {
           const ai = getAiClient();
           return withModelFailover(

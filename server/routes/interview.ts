@@ -66,6 +66,7 @@ export function registerInterviewRoutes(app: Express): void {
 
       const fallbackCount = getConfiguredFallbackProviders().length;
       const { text: rawDetectText } = await runTextWithGeminiOrFallback({
+        metricRoute: 'interview/detect-question',
         geminiFn: () => {
           const ai = getAiClient();
           return withModelFailover(
@@ -374,6 +375,7 @@ export function registerInterviewRoutes(app: Express): void {
 
       const hasExternalFallback = getConfiguredFallbackProviders().length > 0;
       const { text: replyText, modelUsed } = await runTextWithGeminiOrFallback({
+        metricRoute: 'interview/chat',
         geminiFn: () => {
           const ai = getAiClient();
           return withModelFailover(

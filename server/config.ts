@@ -33,6 +33,8 @@ export interface ServerConfig {
   models: GeminiModels;
   timeouts: {
     serverHeadersMs: number;
+    /** SIGTERM drain window; keep below the platform's kill deadline (Cloud Run: 10 s). */
+    shutdownGraceMs: number;
     serverRequestMs: number;
     /** Direct fetch of a portfolio / job-description page. */
     pageFetchMs: number;
@@ -137,6 +139,7 @@ export function loadServerConfig(env: Env = process.env): ServerConfig {
     models,
     timeouts: {
       serverHeadersMs: 65_000,
+      shutdownGraceMs: number('SHUTDOWN_GRACE_MS', 8000, { min: 0, max: 600_000 }),
       serverRequestMs: 120_000,
       pageFetchMs: number('PAGE_FETCH_TIMEOUT_MS', 7000, { min: 500, max: 60_000 }),
       readerFetchMs: number('READER_FETCH_TIMEOUT_MS', 8000, { min: 500, max: 60_000 }),

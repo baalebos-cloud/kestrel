@@ -1,3 +1,4 @@
+import { logger } from './logger.ts';
 import {
   isAbortLike,
   ProviderCooldownError,
@@ -107,6 +108,9 @@ export function classifyProviderError(err: unknown): ClientError {
 export function toClientError(err: unknown, context: string): ClientError {
   const clientError = classifyProviderError(err);
   const detail = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
-  console.error(`[${context}] ${clientError.code} (${clientError.status}) ${detail.slice(0, 1000)}`);
+  logger.error(
+    { event: 'provider_error', context, code: clientError.code, status: clientError.status, detail: detail.slice(0, 1000) },
+    'AI request failed'
+  );
   return clientError;
 }

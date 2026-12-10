@@ -1,3 +1,6 @@
+import { drainer } from '../lifecycle.ts';
+import { failoverReason, providerOfModel, recordGeminiUsage } from '../llm/telemetry.ts';
+import { providerFailovers, timeToFirstToken } from '../metrics.ts';
 import { AnswerRequestSchema, AnswerStreamRequestSchema } from '../../src/shared/apiSchemas.ts';
 import { validateBody } from '../validate.ts';
 import { ProviderCooldownError, ProviderNotConfiguredError } from '../../src/utils/providerErrors.ts';
@@ -142,6 +145,7 @@ ${categoryInstructions}`;
 
       const hasExternalFallback = getConfiguredFallbackProviders().length > 0;
       const { text: rawAnswerText, modelUsed } = await runTextWithGeminiOrFallback({
+        metricRoute: 'interview/answer',
         geminiFn: () => {
           const ai = getAiClient();
           return withModelFailover(
@@ -220,6 +224,7 @@ ${categoryInstructions}`;
 
   // 3b. Real-Time Streaming Teleprompter Answer (SSE) — Gemini primary with Groq -> OpenAI instant fallback
   app.post('/api/interview/answer-stream', validateBody(AnswerStreamRequestSchema), async (req, res) => {
+    const requestStartedAt = performance.now();
     const {
       question,
       mode = 'auto',
@@ -267,10 +272,32 @@ ${categoryInstructions}`;
       }
     });
 
+    let firstChunkRecorded = false;
+    let streamingModel = '';
     const sendEvent = (event: string, data: unknown) => {
       if (clientClosed || res.writableEnded) return;
+      if (event === 'chunk' && !firstChunkRecorded) {
+        firstChunkRecorded = true;
+        timeToFirstToken.observe(
+          { provider: providerOfModel(streamingModel) },
+          (performance.now() - requestStartedAt) / 1000
+        );
+      }
       res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
     };
+
+    // On SIGTERM, let this answer finish within the grace period; past it, end
+    // the stream with an explicit retry signal rather than a dropped socket.
+    const releaseDrain = drainer.register({
+      immediate: false,
+      close: () => {
+        sendEvent('error', { error: 'Server is restarting. Please retry.', code: 'SERVER_RESTARTING' });
+        clientClosed = true;
+        reqAbortController.abort();
+        if (!res.writableEnded) res.end();
+      },
+    });
+    res.on('close', releaseDrain);
 
     // Real SSE ping events flush through HTTP/2 proxies and keep the client watchdog alive during failover
     sendEvent('ping', { stage: 'connecting' });
@@ -448,16 +475,19 @@ ${META_MARKER}
           }
 
           finalModelUsed = streamSession.modelUsed;
+          streamingModel = finalModelUsed;
           const activeParser = streamSession.result.parser;
           fullSpoken = streamSession.result.initialSpoken;
           sendEvent('chunk', { text: fullSpoken });
 
           rawMeta = streamSession.result.preParsedMeta;
+          let lastUsageChunk: unknown = null;
           if (!streamSession.result.alreadyFinished) {
             for await (const chunk of {
               [Symbol.asyncIterator]: () => streamSession.result.iter,
             }) {
               if (clientClosed) break;
+              if (chunk.usageMetadata) lastUsageChunk = chunk;
               const textPart = chunk.text || '';
               if (textPart) {
                 const safeSpoken = activeParser.push(textPart);
@@ -467,6 +497,7 @@ ${META_MARKER}
                 }
               }
             }
+            recordGeminiUsage(finalModelUsed, lastUsageChunk);
             if (clientClosed) {
               if (!res.writableEnded) res.end();
               return;
@@ -498,6 +529,7 @@ ${META_MARKER}
           throw lastGeminiErr ?? new ProviderNotConfiguredError('GEMINI_API_KEY is not configured in the environment.');
         }
 
+        providerFailovers.inc({ route: 'answer-stream', reason: failoverReason(lastGeminiErr) });
         sendEvent('ping', { stage: `fallback_${fallbackProviders[0].id}` });
         const fbStream = await streamWithOpenAiCompatibleFallback({
           systemInstruction: systemPrompt,
@@ -515,6 +547,7 @@ ${META_MARKER}
         }
 
         finalModelUsed = fbStream.modelUsed;
+        streamingModel = finalModelUsed;
         const fbParser = new DelimitedStreamParser(META_MARKER);
         const initialSpoken = fbParser.push(fbStream.firstDelta);
         if (initialSpoken) {
