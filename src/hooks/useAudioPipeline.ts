@@ -1,48 +1,66 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { auth } from '../firebase';
+import { startPcmCapture, type PcmCaptureHandle } from '../audio/pcmCapture';
+import { createFrameBatchedStore } from '../utils/frameBatchedStore';
+
+/** Max audio buffered while the socket authenticates (~3 s of 100 ms chunks). */
+const MAX_PENDING_FRAMES = 30;
+
+/** Mic RMS → 0..1 meter value (speech RMS is typically < 0.15). */
+function levelFromRms(rms: number): number {
+  return Math.min(1, rms * 6);
+}
 
 export type AudioSourceKind = 'mic' | 'tab';
 
-function float32ToInt16Base64(float32: Float32Array): string {
-  const int16 = new Int16Array(float32.length);
-  for (let i = 0; i < float32.length; i++) {
-    const s = Math.max(-1, Math.min(1, float32[i]));
-    int16[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
-  }
-  const bytes = new Uint8Array(int16.buffer);
-  let binary = '';
-  for (let i = 0; i < bytes.byteLength; i++) {
-    binary += String.fromCharCode(bytes[i]);
-  }
-  return btoa(binary);
+type AudioContextCtor = typeof AudioContext;
+
+/** Safari < 14.1 only exposes webkitAudioContext. */
+function getAudioContextCtor(): AudioContextCtor | null {
+  if (typeof window === 'undefined') return null;
+  return (
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: AudioContextCtor }).webkitAudioContext ||
+    null
+  );
 }
 
-function downsampleBuffer(
-  buffer: Float32Array,
-  inputRate: number,
-  targetRate: number
-): Float32Array {
-  if (inputRate === targetRate || inputRate <= targetRate) {
-    return buffer;
+/**
+ * Creates an AudioContext synchronously inside the user gesture. iOS Safari
+ * only lets a context start (or resume) during a tap, so this must run before
+ * any `await` in the click handler.
+ */
+function createGestureAudioContext(sampleRate?: number): AudioContext {
+  const Ctor = getAudioContextCtor();
+  if (!Ctor) {
+    throw new Error('Web Audio is not supported in this browser.');
   }
-  const ratio = inputRate / targetRate;
-  const newLength = Math.round(buffer.length / ratio);
-  const result = new Float32Array(newLength);
-  let offsetResult = 0;
-  let offsetBuffer = 0;
-  while (offsetResult < result.length) {
-    const nextOffsetBuffer = Math.round((offsetResult + 1) * ratio);
-    let accum = 0;
-    let count = 0;
-    for (let i = offsetBuffer; i < nextOffsetBuffer && i < buffer.length; i++) {
-      accum += buffer[i];
-      count++;
-    }
-    result[offsetResult] = count > 0 ? accum / count : 0;
-    offsetResult++;
-    offsetBuffer = nextOffsetBuffer;
+  const ctx = sampleRate ? new Ctor({ sampleRate }) : new Ctor();
+  if (ctx.state === 'suspended') {
+    void ctx.resume().catch(() => undefined);
   }
-  return result;
+  return ctx;
+}
+
+/** Tab/system audio capture (getDisplayMedia) is desktop-only; iOS and Android lack it. */
+export function supportsTabAudioCapture(): boolean {
+  return (
+    typeof navigator !== 'undefined' &&
+    typeof navigator.mediaDevices?.getDisplayMedia === 'function'
+  );
+}
+
+function liveSocketUrl(path: '/ws/transcribe' | '/ws/live'): string {
+  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${protocol}//${window.location.host}${path}`;
+}
+
+/** The ID token is sent as the first frame, never in the URL (keeps it out of logs). */
+async function sendAuthFrame(ws: WebSocket): Promise<void> {
+  const token = (await auth.currentUser?.getIdToken().catch(() => '')) || '';
+  if (ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ type: 'auth', token }));
+  }
 }
 
 function base64PcmToFloat32(base64: string): Float32Array {
@@ -73,12 +91,13 @@ export function useLiveTranscription({
 }: UseLiveTranscriptionOptions) {
   const [isListening, setIsListening] = useState(false);
   const [audioSource, setAudioSource] = useState<AudioSourceKind>('mic');
-  const [inputLevel, setInputLevel] = useState(0);
+  // Updated ~10x/s; kept out of React state so only the meter re-renders.
+  const [inputLevelStore] = useState(() => createFrameBatchedStore(0));
 
   const wsRef = useRef<WebSocket | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
-  const processorRef = useRef<ScriptProcessorNode | null>(null);
+  const captureRef = useRef<PcmCaptureHandle | null>(null);
 
   const interimCbRef = useRef(onInterimText);
   const finalCbRef = useRef(onFinalText);
@@ -88,12 +107,8 @@ export function useLiveTranscription({
   errCbRef.current = onError;
 
   const stopListening = useCallback(() => {
-    try {
-      processorRef.current?.disconnect();
-    } catch {
-      // ignore
-    }
-    processorRef.current = null;
+    captureRef.current?.stop();
+    captureRef.current = null;
 
     try {
       audioCtxRef.current?.close();
@@ -116,18 +131,28 @@ export function useLiveTranscription({
       wsRef.current = null;
     }
 
-    setInputLevel(0);
+    inputLevelStore.setNow(0);
     setIsListening(false);
-  }, []);
+  }, [inputLevelStore]);
 
   const startListening = useCallback(
     async (kind: AudioSourceKind) => {
       stopListening();
       setAudioSource(kind);
 
+      let audioCtx: AudioContext | null = null;
       try {
+        // Must happen synchronously in the tap handler for iOS Safari.
+        audioCtx = createGestureAudioContext();
+        audioCtxRef.current = audioCtx;
+
         let stream: MediaStream;
         if (kind === 'tab') {
+          if (!supportsTabAudioCapture()) {
+            throw new Error(
+              'Call/tab audio capture is only available in desktop Chrome or Edge. On mobile, use Start Listening (microphone).'
+            );
+          }
           const displayStream = await navigator.mediaDevices.getDisplayMedia({
             audio: true,
             video: true,
@@ -155,44 +180,35 @@ export function useLiveTranscription({
           stopListening();
         });
 
-        const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-        const idToken = await auth.currentUser?.getIdToken().catch(() => '');
-        const tokenQuery = idToken ? `?token=${encodeURIComponent(idToken)}` : '';
-        const ws = new WebSocket(`${protocol}//${window.location.host}/ws/transcribe${tokenQuery}`);
+        const ws = new WebSocket(liveSocketUrl('/ws/transcribe'));
         wsRef.current = ws;
+        ws.onopen = () => {
+          void sendAuthFrame(ws);
+        };
 
         let socketReady = false;
-        const pendingFrames: string[] = [];
+        const pendingFrames: ArrayBuffer[] = [];
 
-        const audioCtx = new AudioContext({ sampleRate: 16000 });
         if (audioCtx.state === 'suspended') {
           await audioCtx.resume();
         }
-        audioCtxRef.current = audioCtx;
-        const source = audioCtx.createMediaStreamSource(stream);
-        const processor = audioCtx.createScriptProcessor(4096, 1, 1);
-        processorRef.current = processor;
-
-        source.connect(processor);
-        processor.connect(audioCtx.destination);
-
-        processor.onaudioprocess = (event) => {
-          const rawChannel = event.inputBuffer.getChannelData(0);
-          const channel = downsampleBuffer(rawChannel, audioCtx.sampleRate, 16000);
-          let sum = 0;
-          for (let i = 0; i < channel.length; i++) {
-            sum += channel[i] * channel[i];
+        const ctx = audioCtx;
+        // Raw 16-bit PCM is sent as binary frames (no base64/JSON overhead).
+        const capture = await startPcmCapture(ctx, stream, (pcm, rms) => {
+          inputLevelStore.set(levelFromRms(rms));
+          const socket = wsRef.current;
+          if (socketReady && socket?.readyState === WebSocket.OPEN) {
+            socket.send(pcm);
+          } else if (!socketReady && pendingFrames.length < MAX_PENDING_FRAMES) {
+            pendingFrames.push(pcm);
           }
-          const rms = Math.min(1, Math.sqrt(sum / channel.length) * 6);
-          setInputLevel(rms);
-
-          const base64 = float32ToInt16Base64(channel);
-          if (wsRef.current?.readyState === WebSocket.OPEN && socketReady) {
-            wsRef.current.send(JSON.stringify({ audio: base64 }));
-          } else if (!socketReady && pendingFrames.length < 12) {
-            pendingFrames.push(base64);
-          }
-        };
+        });
+        if (audioCtxRef.current !== ctx) {
+          // Stopped while the capture module was loading.
+          capture.stop();
+          return;
+        }
+        captureRef.current = capture;
 
         ws.onmessage = (msgEvent) => {
           try {
@@ -205,7 +221,7 @@ export function useLiveTranscription({
               socketReady = true;
               while (pendingFrames.length > 0 && ws.readyState === WebSocket.OPEN) {
                 const frame = pendingFrames.shift();
-                if (frame) ws.send(JSON.stringify({ audio: frame }));
+                if (frame) ws.send(frame);
               }
             } else if (data.type === 'interim' && data.text) {
               interimCbRef.current(data.text);
@@ -223,6 +239,12 @@ export function useLiveTranscription({
         ws.onerror = () => {
           errCbRef.current('Live transcription socket failed. Switching to manual/offline mode.');
           stopListening();
+        };
+        ws.onclose = () => {
+          // Server-initiated close (idle/max-duration/auth). Intentional stops clear wsRef first.
+          if (wsRef.current === ws) {
+            stopListening();
+          }
         };
 
         setIsListening(true);
@@ -242,7 +264,7 @@ export function useLiveTranscription({
   return {
     isListening,
     audioSource,
-    inputLevel,
+    inputLevelStore,
     startListening,
     stopListening,
   };
@@ -260,7 +282,7 @@ export function useLiveVoiceCoach(options: {
   const streamRef = useRef<MediaStream | null>(null);
   const inputCtxRef = useRef<AudioContext | null>(null);
   const outputCtxRef = useRef<AudioContext | null>(null);
-  const processorRef = useRef<ScriptProcessorNode | null>(null);
+  const captureRef = useRef<PcmCaptureHandle | null>(null);
   const nextStartTimeRef = useRef<number>(0);
 
   const inCb = useRef(options.onInputTranscript);
@@ -271,12 +293,8 @@ export function useLiveVoiceCoach(options: {
   errCb.current = options.onError;
 
   const stop = useCallback(() => {
-    try {
-      processorRef.current?.disconnect();
-    } catch {
-      // ignore
-    }
-    processorRef.current = null;
+    captureRef.current?.stop();
+    captureRef.current = null;
 
     try {
       inputCtxRef.current?.close();
@@ -316,44 +334,42 @@ export function useLiveVoiceCoach(options: {
     setIsConnecting(true);
 
     try {
+      // Create both contexts synchronously in the tap handler (iOS Safari).
+      const inputCtx = createGestureAudioContext();
+      const outputCtx = createGestureAudioContext(24000);
+      inputCtxRef.current = inputCtx;
+      outputCtxRef.current = outputCtx;
+
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       streamRef.current = stream;
 
-      const inputCtx = new AudioContext({ sampleRate: 16000 });
       if (inputCtx.state === 'suspended') {
         await inputCtx.resume();
       }
-      const outputCtx = new AudioContext({ sampleRate: 24000 });
       if (outputCtx.state === 'suspended') {
         await outputCtx.resume();
       }
-      inputCtxRef.current = inputCtx;
-      outputCtxRef.current = outputCtx;
       nextStartTimeRef.current = outputCtx.currentTime;
 
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const idToken = await auth.currentUser?.getIdToken().catch(() => '');
-      const tokenQuery = idToken ? `?token=${encodeURIComponent(idToken)}` : '';
-      const ws = new WebSocket(`${protocol}//${window.location.host}/ws/live${tokenQuery}`);
+      const ws = new WebSocket(liveSocketUrl('/ws/live'));
       wsRef.current = ws;
-
-      const source = inputCtx.createMediaStreamSource(stream);
-      const processor = inputCtx.createScriptProcessor(4096, 1, 1);
-      processorRef.current = processor;
-      source.connect(processor);
-      processor.connect(inputCtx.destination);
-
-      processor.onaudioprocess = (event) => {
-        if (wsRef.current?.readyState === WebSocket.OPEN) {
-          const downsampled = downsampleBuffer(
-            event.inputBuffer.getChannelData(0),
-            inputCtx.sampleRate,
-            16000
-          );
-          const base64 = float32ToInt16Base64(downsampled);
-          wsRef.current.send(JSON.stringify({ audio: base64 }));
-        }
+      let sessionReady = false;
+      ws.onopen = () => {
+        void sendAuthFrame(ws);
       };
+
+      const capture = await startPcmCapture(inputCtx, stream, (pcm) => {
+        // Audio is only sent after the server has authenticated and opened the session.
+        const socket = wsRef.current;
+        if (sessionReady && socket?.readyState === WebSocket.OPEN) {
+          socket.send(pcm);
+        }
+      });
+      if (inputCtxRef.current !== inputCtx) {
+        capture.stop();
+        return;
+      }
+      captureRef.current = capture;
 
       ws.onmessage = (event) => {
         try {
@@ -364,6 +380,7 @@ export function useLiveVoiceCoach(options: {
             message?: string;
           };
           if (data.type === 'ready') {
+            sessionReady = true;
             setIsConnecting(false);
             setIsActive(true);
           } else if (data.type === 'inputTranscript' && data.text) {
@@ -395,6 +412,11 @@ export function useLiveVoiceCoach(options: {
       ws.onerror = () => {
         errCb.current('Unable to connect to Gemini Live voice session.');
         stop();
+      };
+      ws.onclose = () => {
+        if (wsRef.current === ws) {
+          stop();
+        }
       };
     } catch (err) {
       errCb.current(err instanceof Error ? err.message : 'Microphone access failed.');

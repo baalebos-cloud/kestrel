@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   AudioLines,
@@ -42,14 +42,6 @@ import {
 import {
   clearLegacyAnonymousVault,
   DEFAULT_OVERLAY_SETTINGS,
-  inspectLegacyAnonymousVault,
-  loadChatHistory,
-  loadConsultingBrief,
-  loadDatasetEntries,
-  loadJobDescription,
-  loadOverlaySettings,
-  loadResumeProfile,
-  loadSavedSessions,
   saveChatHistory,
   saveConsultingBrief,
   saveDatasetEntries,
@@ -63,19 +55,15 @@ import {
   clearCloudChatMessages,
   deleteCloudDatasetEntry,
   deleteCloudSession,
-  ensureUserAccountDoc,
-  loadCloudChatMessages,
-  loadCloudContextDocs,
-  loadCloudDatasetEntries,
-  loadCloudSessions,
   markUserLocalVaultMigrated,
   saveCloudChatMessage,
   saveCloudContextDoc,
   saveCloudDatasetBatch,
   saveCloudDatasetEntry,
   saveCloudSession,
-} from './utils/firestoreVault';
+} from './utils/cloudVault';
 import { retrieveTopDatasetEntries } from './utils/hybridRetrieval';
+import { datasetSync } from './utils/datasetSyncInstance';
 import {
   detectCompletedQuestion,
   normalizeCoachingAnswer,
@@ -86,16 +74,41 @@ import { isSampleDatasetEntry } from './utils/personalDataset';
 import { getQuickPromptsForEngagement } from './utils/consultingPrep';
 import { computeResumeJobOverlap } from './utils/jobDescription';
 import { DEFAULT_TOGGLE_SHORTCUT, matchesShortcut } from './utils/shortcutMatcher';
-import { useLiveTranscription } from './hooks/useAudioPipeline';
+import { supportsTabAudioCapture, useLiveTranscription } from './hooks/useAudioPipeline';
 import { useOnlineStatus } from './hooks/usePWAInstall';
+import { useVaultSync } from './hooks/useVaultSync';
 import { AuthGateScreen } from './components/AuthGateScreen';
 import { StealthOverlayHud } from './components/StealthOverlayHud';
-import { PersonalDatasetPanel } from './components/PersonalDatasetPanel';
-import { ResumePanel } from './components/ResumePanel';
-import { CoachingChatPanel } from './components/CoachingChatPanel';
-import { OfflineVaultPanel } from './components/OfflineVaultPanel';
+// Secondary tabs are code-split so the live overlay (the latency-critical
+// screen) loads first; each tab's chunk is fetched on first visit.
+const PersonalDatasetPanel = lazy(() =>
+  import('./components/PersonalDatasetPanel').then((m) => ({ default: m.PersonalDatasetPanel }))
+);
+const ResumePanel = lazy(() =>
+  import('./components/ResumePanel').then((m) => ({ default: m.ResumePanel }))
+);
+const CoachingChatPanel = lazy(() =>
+  import('./components/CoachingChatPanel').then((m) => ({ default: m.CoachingChatPanel }))
+);
+const OfflineVaultPanel = lazy(() =>
+  import('./components/OfflineVaultPanel').then((m) => ({ default: m.OfflineVaultPanel }))
+);
+
+function TabLoadingFallback() {
+  return (
+    <div className="flex min-h-[240px] items-center justify-center rounded-xl border border-slate-800 bg-[#11161E]">
+      <span className="font-mono text-xs text-slate-500">Loading…</span>
+    </div>
+  );
+}
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
+import {
+  InputLevelReadout,
+  InterimTranscriptBubble,
+  TranscriptEmptyState,
+} from './components/LiveIndicators';
+import { createFrameBatchedStore } from './utils/frameBatchedStore';
 
 type ActiveTab = 'overlay' | 'dataset' | 'chat' | 'resume' | 'vault';
 
@@ -128,10 +141,12 @@ export default function App() {
   const [sessionTitle, setSessionTitle] = useState('Live Interview Session');
   const [sessionCompany, setSessionCompany] = useState('');
   const [transcript, setTranscript] = useState<TranscriptEntry[]>([]);
-  const [interimText, setInterimText] = useState('');
+  // High-frequency values live in frame-batched stores, not React state, so a
+  // streamed token or interim transcript doesn't re-render the whole App.
+  const [interimTextStore] = useState(() => createFrameBatchedStore(''));
   const [currentAnswer, setCurrentAnswer] = useState<CoachingAnswer | null>(null);
   const [activeQuestion, setActiveQuestion] = useState<string | null>(null);
-  const [streamingAnswerText, setStreamingAnswerText] = useState('');
+  const [streamingTextStore] = useState(() => createFrameBatchedStore(''));
   const [answerHistory, setAnswerHistory] = useState<CoachingAnswer[]>([]);
   const [isGenerating, setIsGenerating] = useState(false);
   const [isTranscribingFile, setIsTranscribingFile] = useState(false);
@@ -169,16 +184,21 @@ export default function App() {
   resumeRef.current = resume;
 
   useEffect(() => {
-    const container = transcriptContainerRef.current;
-    if (!container) return;
-    const prefersReduced =
-      typeof window !== 'undefined' &&
-      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    container.scrollTo({
-      top: container.scrollHeight,
-      behavior: prefersReduced ? 'auto' : 'smooth',
-    });
-  }, [transcript.length, interimText]);
+    const scrollToLatest = () => {
+      const container = transcriptContainerRef.current;
+      if (!container) return;
+      const prefersReduced =
+        typeof window !== 'undefined' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      container.scrollTo({
+        top: container.scrollHeight,
+        behavior: prefersReduced ? 'auto' : 'smooth',
+      });
+    };
+    scrollToLatest();
+    // Interim text updates arrive via the store, outside React state.
+    return interimTextStore.subscribe(scrollToLatest);
+  }, [transcript.length, interimTextStore]);
 
   // Monitor Firebase Auth session and clear memory cleanly on sign-out
   useEffect(() => {
@@ -190,6 +210,7 @@ export default function App() {
       setAuthUser(user);
       setAuthReady(true);
       if (!user) {
+        datasetSync.reset();
         streamAbortRef.current?.abort();
         setResume(null);
         setJobDescription(null);
@@ -210,12 +231,26 @@ export default function App() {
     return () => unsubscribe();
   }, []);
 
-  // Fetch provider readiness once on boot
+  // Proactively push dataset changes to the server cache (debounced) so the
+  // first live question after an edit doesn't pay for the upload.
   useEffect(() => {
+    if (!authUser || !isOnline) return;
+    const timer = setTimeout(() => {
+      void datasetSync.ensureSynced(datasetEntries).catch(() => {
+        // Non-fatal: the next AI request re-syncs on demand.
+      });
+    }, 1500);
+    return () => clearTimeout(timer);
+  }, [authUser, datasetEntries, isOnline]);
+
+  // Provider readiness (authenticated: key presence is not public information).
+  useEffect(() => {
+    if (!authUser) return;
+    let cancelled = false;
     void (async () => {
       try {
-        const res = await fetch('/api/health');
-        if (!res.ok) return;
+        const res = await fetch('/api/capabilities', { headers: await getAuthHeaders() });
+        if (!res.ok || cancelled) return;
         const data = (await res.json()) as {
           hasKey?: boolean;
           hasGroqKey?: boolean;
@@ -230,108 +265,23 @@ export default function App() {
         // Keep default status label silently
       }
     })();
-  }, []);
-
-  // Hydrate UID-scoped IndexedDB immediately, then sync private Firestore vault
-  useEffect(() => {
-    const user = authUser;
-    if (!user) return;
-    let cancelled = false;
-    const uid = user.uid;
-
-    void (async () => {
-      try {
-        const [
-          localResume,
-          localJobDesc,
-          localBrief,
-          localDataset,
-          localSessions,
-          localChat,
-          localSettings,
-        ] = await Promise.all([
-          loadResumeProfile(uid),
-          loadJobDescription(uid),
-          loadConsultingBrief(uid),
-          loadDatasetEntries(uid),
-          loadSavedSessions(uid),
-          loadChatHistory(uid),
-          loadOverlaySettings(uid),
-        ]);
-        if (cancelled) return;
-        setResume(localResume);
-        setJobDescription(localJobDesc);
-        setConsultingBrief(localBrief);
-        setDatasetEntries(localDataset);
-        setSessions(localSessions);
-        setChatMessages(localChat);
-        setOverlaySettings(localSettings);
-
-        if (!navigator.onLine) return;
-
-        const accountStatus = await ensureUserAccountDoc(user);
-        if (cancelled) return;
-
-        const [cloudCtx, cloudDataset, cloudSessions, cloudChat] = await Promise.all([
-          loadCloudContextDocs(uid),
-          loadCloudDatasetEntries(uid),
-          loadCloudSessions(uid),
-          loadCloudChatMessages(uid),
-        ]);
-        if (cancelled) return;
-
-        if (cloudCtx.resume) {
-          setResume(cloudCtx.resume);
-          void saveResumeProfile(cloudCtx.resume, uid);
-        }
-        if (cloudCtx.jobDescription) {
-          setJobDescription(cloudCtx.jobDescription);
-          void saveJobDescription(cloudCtx.jobDescription, uid);
-        }
-        if (cloudCtx.consultingBrief) {
-          setConsultingBrief(cloudCtx.consultingBrief);
-          void saveConsultingBrief(cloudCtx.consultingBrief, uid);
-        }
-        if (cloudCtx.overlaySettings) {
-          const mergedSettings = { ...DEFAULT_OVERLAY_SETTINGS, ...cloudCtx.overlaySettings };
-          setOverlaySettings(mergedSettings);
-          void saveOverlaySettings(mergedSettings, uid);
-        }
-
-        if (cloudDataset.length > 0 || localDataset.length === 0) {
-          setDatasetEntries(cloudDataset);
-          void saveDatasetEntries(cloudDataset, uid);
-        }
-        if (cloudSessions.length > 0 || localSessions.length === 0) {
-          setSessions(cloudSessions);
-          void saveSessions(cloudSessions, uid);
-        }
-        if (cloudChat.length > 0 || localChat.length === 0) {
-          setChatMessages(cloudChat);
-          void saveChatHistory(cloudChat, uid);
-        }
-
-        if (!accountStatus.migratedLocalVault) {
-          const legacy = await inspectLegacyAnonymousVault();
-          if (!cancelled && legacy) {
-            setLegacySnapshot(legacy);
-          }
-        }
-      } catch (err) {
-        if (!cancelled) {
-          setErrorNotice(
-            err instanceof Error
-              ? err.message
-              : 'Unable to sync your private cloud vault right now.'
-          );
-        }
-      }
-    })();
-
     return () => {
       cancelled = true;
     };
   }, [authUser]);
+
+  // Hydrate UID-scoped IndexedDB immediately, then reconcile with the Firestore vault.
+  useVaultSync(authUser, {
+    setResume,
+    setJobDescription,
+    setConsultingBrief,
+    setDatasetEntries,
+    setSessions,
+    setChatMessages,
+    setOverlaySettings,
+    setLegacySnapshot,
+    setErrorNotice,
+  });
 
   const handleSignIn = useCallback(async () => {
     setIsSigningIn(true);
@@ -656,7 +606,8 @@ export default function App() {
                   projectNames: resumeRef.current.projects.map((p) => p.name).slice(0, 12),
                 }
               : undefined,
-            matchedEntries: matched,
+            // The audit only needs entry text; embeddings are ~70% of each entry's size.
+            matchedEntries: matched.map(({ embedding: _embedding, lexicalTokens: _tokens, ...rest }) => rest),
             citations: completedAnswer.citations || [],
           }),
         });
@@ -697,7 +648,7 @@ export default function App() {
       streamAbortRef.current?.abort();
       setErrorNotice(null);
       setActiveQuestion(cleanQ);
-      setStreamingAnswerText('');
+      streamingTextStore.setNow('');
       setIsGenerating(true);
 
       if (!answeredQuestionsRef.current.includes(cleanQ)) {
@@ -738,24 +689,23 @@ export default function App() {
       let doneReceived = false;
 
       try {
-        const authHeaders = await getAuthHeaders({ 'Content-Type': 'application/json' });
-        const res = await fetch('/api/interview/answer-stream', {
-          method: 'POST',
-          headers: authHeaders,
-          signal: controller.signal,
-          body: JSON.stringify({
+        // Dataset is referenced by fingerprint (server-cached), not re-uploaded per question.
+        const res = await datasetSync.postWithDataset(
+          '/api/interview/answer-stream',
+          {
             question: cleanQ,
             mode,
             resume,
             jobDescription,
             engagementType,
             consultingBrief,
-            datasetEntries: currentDataset,
             strictReground: Boolean(strictReground),
             deepThinking: useDeep,
             conversationContext: transcriptRef.current.slice(-6).map((t) => t.text),
-          }),
-        });
+          },
+          currentDataset,
+          { signal: controller.signal }
+        );
         if (!res.ok || !res.body) {
           let errMsg = 'Failed to generate coaching answer.';
           try {
@@ -807,7 +757,7 @@ export default function App() {
                   firstTokenMs = Math.round(performance.now() - startedAt);
                 }
                 streamedText += textPart;
-                setStreamingAnswerText(streamedText);
+                streamingTextStore.set(streamedText);
               }
             } else if (eventName === 'spoken_done') {
               resetWatchdog(10000);
@@ -836,7 +786,7 @@ export default function App() {
                 promotedAnswerId = withTiming.id;
                 setCurrentAnswer(withTiming);
                 setAnswerHistory((prev) => [withTiming, ...prev]);
-                setStreamingAnswerText('');
+                streamingTextStore.setNow('');
                 setIsGenerating(false);
               }
             } else if (eventName === 'done') {
@@ -922,24 +872,22 @@ export default function App() {
         } else if (!promotedAnswerId) {
           // Automatic non-streaming fallback if SSE transport stalled/failed before first token
           try {
-            const directHeaders = await getAuthHeaders({ 'Content-Type': 'application/json' });
-            const directRes = await fetch('/api/interview/answer', {
-              method: 'POST',
-              headers: directHeaders,
-              signal: AbortSignal.timeout(useDeep ? 30000 : 22000),
-              body: JSON.stringify({
+            const directRes = await datasetSync.postWithDataset(
+              '/api/interview/answer',
+              {
                 question: cleanQ,
                 mode,
                 resume,
                 jobDescription,
                 engagementType,
                 consultingBrief,
-                datasetEntries: currentDataset,
                 strictReground: Boolean(strictReground),
                 deepThinking: useDeep,
                 conversationContext: transcriptRef.current.slice(-6).map((t) => t.text),
-              }),
-            });
+              },
+              currentDataset,
+              { signal: AbortSignal.timeout(useDeep ? 30000 : 22000) }
+            );
             if (streamAbortRef.current !== controller) return;
             if (directRes.ok) {
               const directData = (await directRes.json()) as {
@@ -1000,7 +948,7 @@ export default function App() {
       } finally {
         clearTimeout(timeoutId);
         if (streamAbortRef.current === controller) {
-          setStreamingAnswerText('');
+          streamingTextStore.setNow('');
           setIsGenerating(false);
         }
       }
@@ -1019,6 +967,16 @@ export default function App() {
   );
 
   // Automatic question detection pipeline when final or settled speech chunks arrive
+  // Stable identities so the memoised HUD doesn't re-render on every App render.
+  const handleEscalateDeepThinking = useCallback(
+    (q: string) => void requestAnswerForQuestion(q, true),
+    [requestAnswerForQuestion]
+  );
+  const handleRegroundWithDataset = useCallback(
+    (q: string) => void requestAnswerForQuestion(q, undefined, true),
+    [requestAnswerForQuestion]
+  );
+
   const processNewTranscriptChunk = useCallback(
     async (text: string) => {
       const clean = text.trim();
@@ -1031,7 +989,7 @@ export default function App() {
 
       // Prevent double-processing if interim timer and final event fire for identical speech
       if (clean.toLowerCase() === lastProcessedTextRef.current.toLowerCase()) {
-        setInterimText('');
+        interimTextStore.setNow('');
         return;
       }
       lastProcessedTextRef.current = clean;
@@ -1046,7 +1004,7 @@ export default function App() {
 
       const updatedTranscript = [...transcriptRef.current, entry];
       setTranscript(updatedTranscript);
-      setInterimText('');
+      interimTextStore.setNow('');
 
       if (!overlaySettings.autoDetectQuestions) return;
 
@@ -1111,7 +1069,7 @@ export default function App() {
 
   const liveAudio = useLiveTranscription({
     onInterimText: (text) => {
-      setInterimText(text);
+      interimTextStore.set(text);
       if (interimFlushTimerRef.current) {
         clearTimeout(interimFlushTimerRef.current);
       }
@@ -1274,6 +1232,8 @@ export default function App() {
     void requestAnswerForQuestion(question);
   };
 
+  const canCaptureTabAudio = supportsTabAudioCapture();
+
   const togglePrimaryListening = () => {
     setErrorNotice(null);
     if (liveAudio.isListening) {
@@ -1315,7 +1275,7 @@ export default function App() {
     return (
       <div
         id="cloaked-scratchpad-view"
-        className="min-h-screen bg-[#090C10] text-slate-200 flex flex-col"
+        className="min-h-screen bg-[#090C10] text-slate-200 flex flex-col pt-safe pb-safe px-safe"
       >
         <div className="mx-auto flex w-full max-w-4xl flex-1 flex-col px-6 py-8">
           <div className="flex items-center justify-between border-b border-slate-800/80 pb-3">
@@ -1343,9 +1303,10 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen bg-[#090C10] text-[#F3F6FA] pb-20 md:pb-8">
+    <div className="min-h-screen bg-[#090C10] text-[#F3F6FA] pb-mobile-nav md:pb-8">
       {/* Top Bar Contract: [Brand] — [4 Nav Links] — [1 Primary Action] */}
-      <header className="sticky top-0 z-30 border-b border-slate-800/90 bg-[#090C10]/90 backdrop-blur-md">
+      {/* pt-safe/px-safe keep the header (and Start Listening) clear of the iOS status bar / notch */}
+      <header className="sticky top-0 z-30 border-b border-slate-800/90 bg-[#090C10]/90 backdrop-blur-md pt-safe px-safe">
         <div className="mx-auto flex h-[54px] max-w-7xl items-center justify-between gap-8 px-4 sm:px-6">
           {/* Zone 1: Single-element Brand Wordmark */}
           <button
@@ -1463,7 +1424,7 @@ export default function App() {
                 <span aria-hidden="true">·</span>
                 <span className="font-mono text-sky-400 tabular-nums whitespace-nowrap">
                   {liveAudio.audioSource === 'tab' ? 'Tab' : 'Mic'}{' '}
-                  {Math.round(liveAudio.inputLevel * 100)}%
+                  <InputLevelReadout store={liveAudio.inputLevelStore} />
                 </span>
               </>
             )}
@@ -1649,8 +1610,13 @@ export default function App() {
                     type="button"
                     aria-label="Capture Call Audio"
                     onClick={() => void liveAudio.startListening('tab')}
-                    className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-[#090C10] px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:border-slate-600 sm:px-3"
-                    title="Capture caller audio directly from Zoom/Meet/Teams browser tab"
+                    disabled={!canCaptureTabAudio}
+                    className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-[#090C10] px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:border-slate-600 disabled:cursor-not-allowed disabled:opacity-40 sm:px-3"
+                    title={
+                      canCaptureTabAudio
+                        ? 'Capture caller audio directly from Zoom/Meet/Teams browser tab'
+                        : 'Call/tab audio capture needs desktop Chrome or Edge. On mobile, use Start Listening (microphone).'
+                    }
                   >
                     <MonitorSpeaker className="h-3.5 w-3.5 shrink-0 text-sky-400" />
                     <span className="truncate sm:hidden">Call</span>
@@ -1705,15 +1671,15 @@ export default function App() {
               <StealthOverlayHud
                 answer={currentAnswer}
                 activeQuestion={activeQuestion}
-                streamingText={streamingAnswerText}
+                streamingTextStore={streamingTextStore}
                 isGenerating={isGenerating}
                 isListening={liveAudio.isListening}
-                liveTranscriptPreview={interimText}
+                interimTextStore={interimTextStore}
                 settings={overlaySettings}
                 engagementType={engagementType}
                 onUpdateSettings={updateOverlaySettings}
-                onEscalateDeepThinking={(q) => void requestAnswerForQuestion(q, true)}
-                onRegroundWithDataset={(q) => void requestAnswerForQuestion(q, undefined, true)}
+                onEscalateDeepThinking={handleEscalateDeepThinking}
+                onRegroundWithDataset={handleRegroundWithDataset}
                 onRecordingShortcutChange={setIsRecordingShortcut}
               />
 
@@ -1805,12 +1771,10 @@ export default function App() {
                   data-testid="live-transcript-stream"
                   className="mt-3 max-h-64 space-y-2.5 overflow-y-auto pr-1"
                 >
-                  {transcript.length === 0 && !interimText && (
-                    <p className="py-6 text-center text-xs text-slate-500">
-                      Start Listening (mic or call tab audio) or run a practice question to see
-                      real-time transcription here.
-                    </p>
-                  )}
+                  <TranscriptEmptyState
+                    store={interimTextStore}
+                    hasTranscript={transcript.length > 0}
+                  />
 
                   {transcript.map((item) => (
                     <div
@@ -1837,12 +1801,7 @@ export default function App() {
                     </div>
                   ))}
 
-                  {interimText && (
-                    <div className="rounded-lg border border-dashed border-sky-500/40 bg-[#090C10] p-2.5 text-xs text-slate-300">
-                      <span className="text-[11px] font-medium text-sky-400">Listening...</span>
-                      <p className="mt-1">{interimText}</p>
-                    </div>
-                  )}
+                  <InterimTranscriptBubble store={interimTextStore} />
                 </div>
 
                 {/* Save Session Locally */}
@@ -1992,6 +1951,8 @@ export default function App() {
           </div>
         )}
 
+        {/* Lazy tab chunks are precached by the service worker, so they still load offline. */}
+        <Suspense fallback={<TabLoadingFallback />}>
         {activeTab === 'dataset' && (
           <PersonalDatasetPanel
             entries={datasetEntries}
@@ -2039,12 +2000,13 @@ export default function App() {
             onPracticeQuestion={handlePracticeFromVault}
           />
         )}
+        </Suspense>
       </main>
 
       {/* Mobile Bottom Thumb-Zone Navigation (44px+ hitboxes, <=15% sticky height cap) */}
       <nav
         aria-label="Mobile Navigation"
-        className="fixed bottom-0 left-0 right-0 z-30 grid h-[60px] grid-cols-5 items-center border-t border-slate-800 bg-[#090C10]/95 backdrop-blur-md pb-safe md:hidden"
+        className="fixed bottom-0 left-0 right-0 z-30 grid h-mobile-nav grid-cols-5 items-center border-t border-slate-800 bg-[#090C10]/95 backdrop-blur-md pb-safe px-safe md:hidden"
       >
         {(
           [

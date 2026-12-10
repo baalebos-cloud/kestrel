@@ -1,3 +1,9 @@
+import {
+  ProviderEmptyResponseError,
+  ProviderHttpError,
+  ProviderNotConfiguredError,
+  ProvidersExhaustedError,
+} from './providerErrors.ts';
 export type FallbackProviderId = 'groq' | 'openai' | 'openrouter';
 
 export interface OpenAiCompatibleProvider {
@@ -371,10 +377,10 @@ export async function completeWithOpenAiCompatibleFallback(
 ): Promise<{ text: string; modelUsed: string; providerId: FallbackProviderId }> {
   const providers = opts.providers ?? getConfiguredFallbackProviders();
   if (providers.length === 0) {
-    throw new Error('No Groq or OpenAI fallback API key configured.');
+    throw new ProviderNotConfiguredError('No Groq or OpenAI fallback API key configured.');
   }
   const fetchFn = opts.fetchImpl ?? fetch;
-  const errors: string[] = [];
+  const errors: unknown[] = [];
 
   for (const provider of providers) {
     if (opts.externalSignal?.aborted) {
@@ -440,7 +446,7 @@ export async function completeWithOpenAiCompatibleFallback(
               continue;
             }
             if (isModelAccessOrNotFoundError(res.status, errBody)) {
-              errors.push(`${provider.label} (${modelToTry}) unavailable: ${errBody.slice(0, 140)}`);
+              errors.push(new ProviderHttpError(provider.id, res.status, `${provider.label} (${modelToTry}) unavailable: ${errBody.slice(0, 140)}`));
               if (!discoveredLoaded) {
                 discoveredLoaded = true;
                 const discovered = await discoverProviderChatModels(
@@ -457,7 +463,7 @@ export async function completeWithOpenAiCompatibleFallback(
             if (res.status === 401 || res.status === 429) {
               candidateQueue.length = 0;
             }
-            throw new Error(`${provider.label} HTTP ${res.status}: ${errBody.slice(0, 200)}`);
+            throw new ProviderHttpError(provider.id, res.status, `${provider.label} HTTP ${res.status}: ${errBody.slice(0, 200)}`);
           }
 
           const data = (await res.json()) as {
@@ -466,7 +472,7 @@ export async function completeWithOpenAiCompatibleFallback(
           const rawText = (data.choices?.[0]?.message?.content || '').trim();
           const text = stripThinkingTags(rawText);
           if (!text) {
-            throw new Error(`${provider.label} (${modelToTry}) returned empty response`);
+            throw new ProviderEmptyResponseError(`${provider.label} (${modelToTry}) returned empty response`);
           }
 
           rememberWorkingModel(provider, modelToTry);
@@ -479,8 +485,7 @@ export async function completeWithOpenAiCompatibleFallback(
           if (opts.externalSignal?.aborted) {
             throw err;
           }
-          const msg = err instanceof Error ? err.message : String(err);
-          errors.push(msg);
+          errors.push(err);
           break;
         } finally {
           cleanup();
@@ -491,7 +496,7 @@ export async function completeWithOpenAiCompatibleFallback(
     }
   }
 
-  throw new Error(errors.join(' | ') || 'Fallback providers failed.');
+  throw new ProvidersExhaustedError(errors, 'Fallback providers failed.');
 }
 
 /**
@@ -554,10 +559,10 @@ export async function streamWithOpenAiCompatibleFallback(opts: {
 }): Promise<OpenAiStreamResult> {
   const providers = opts.providers ?? getConfiguredFallbackProviders();
   if (providers.length === 0) {
-    throw new Error('No Groq or OpenAI fallback API key configured.');
+    throw new ProviderNotConfiguredError('No Groq or OpenAI fallback API key configured.');
   }
   const fetchFn = opts.fetchImpl ?? fetch;
-  const errors: string[] = [];
+  const errors: unknown[] = [];
 
   for (const provider of providers) {
     if (opts.externalSignal?.aborted) {
@@ -615,7 +620,7 @@ export async function streamWithOpenAiCompatibleFallback(opts: {
           clearTimeout(timer);
           cleanup();
           if (isModelAccessOrNotFoundError(res.status, errBody)) {
-            errors.push(`${provider.label} (${modelToTry}) unavailable: ${errBody.slice(0, 140)}`);
+            errors.push(new ProviderHttpError(provider.id, res.status, `${provider.label} (${modelToTry}) unavailable: ${errBody.slice(0, 140)}`));
             if (!discoveredLoaded) {
               discoveredLoaded = true;
               const discovered = await discoverProviderChatModels(
@@ -633,7 +638,7 @@ export async function streamWithOpenAiCompatibleFallback(opts: {
           if (res.status === 401 || res.status === 429) {
             candidateQueue.length = 0;
           }
-          throw new Error(`${provider.label} stream HTTP ${res.status}: ${errBody.slice(0, 200)}`);
+          throw new ProviderHttpError(provider.id, res.status, `${provider.label} stream HTTP ${res.status}: ${errBody.slice(0, 200)}`);
         }
 
         const deltaGen = iterateOpenAiSseDeltas(res.body);
@@ -650,7 +655,7 @@ export async function streamWithOpenAiCompatibleFallback(opts: {
         cleanup();
 
         if (!firstDelta) {
-          throw new Error(`${provider.label} (${modelToTry}) opened empty SSE stream`);
+          throw new ProviderEmptyResponseError(`${provider.label} (${modelToTry}) opened empty SSE stream`);
         }
 
         rememberWorkingModel(provider, modelToTry);
@@ -666,13 +671,13 @@ export async function streamWithOpenAiCompatibleFallback(opts: {
         if (opts.externalSignal?.aborted) {
           throw err;
         }
-        errors.push(err instanceof Error ? err.message : String(err));
+        errors.push(err);
         if (candidateQueue.length === 0 || triedModels.size >= 3) break;
       }
     }
   }
 
-  throw new Error(errors.join(' | ') || 'All fallback streams failed.');
+  throw new ProvidersExhaustedError(errors, 'All fallback streams failed.');
 }
 
 export async function transcribeWithFallbackProviders(opts: {
@@ -685,10 +690,10 @@ export async function transcribeWithFallbackProviders(opts: {
     Boolean(p.audioUrl)
   );
   if (providers.length === 0) {
-    throw new Error('No Groq or OpenAI fallback API key configured.');
+    throw new ProviderNotConfiguredError('No Groq or OpenAI fallback API key configured.');
   }
   const fetchFn = opts.fetchImpl ?? fetch;
-  const errors: string[] = [];
+  const errors: unknown[] = [];
 
   const ext = opts.mimeType.includes('mp4')
     ? 'mp4'
@@ -720,10 +725,10 @@ export async function transcribeWithFallbackProviders(opts: {
         if (!res.ok) {
           const errBody = await res.text().catch(() => '');
           if (isModelAccessOrNotFoundError(res.status, errBody)) {
-            errors.push(`${provider.label} (${audioModel}) unavailable: ${errBody.slice(0, 120)}`);
+            errors.push(new ProviderHttpError(provider.id, res.status, `${provider.label} (${audioModel}) unavailable: ${errBody.slice(0, 120)}`));
             continue;
           }
-          throw new Error(`${provider.label} audio HTTP ${res.status}: ${errBody.slice(0, 160)}`);
+          throw new ProviderHttpError(provider.id, res.status, `${provider.label} audio HTTP ${res.status}: ${errBody.slice(0, 160)}`);
         }
         const data = (await res.json()) as { text?: string };
         return {
@@ -731,11 +736,11 @@ export async function transcribeWithFallbackProviders(opts: {
           modelUsed: `${provider.id}/${audioModel}`,
         };
       } catch (err) {
-        errors.push(err instanceof Error ? err.message : String(err));
+        errors.push(err);
         break;
       }
     }
   }
 
-  throw new Error(errors.join(' | ') || 'Fallback transcription failed.');
+  throw new ProvidersExhaustedError(errors, 'Fallback transcription failed.');
 }

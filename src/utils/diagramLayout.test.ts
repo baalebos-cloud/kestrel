@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { computeDiagramLayout } from './diagramLayout';
+import { computeDiagramLayout } from './diagramLayout.ts';
 
 test('computeDiagramLayout positions nodes across tiers without overlap', () => {
   const layout = computeDiagramLayout({

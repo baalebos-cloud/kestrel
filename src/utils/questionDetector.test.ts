@@ -6,7 +6,7 @@ import {
   isBackchannelOrNoise,
   normalizeCoachingAnswer,
   safeParseJson,
-} from './questionDetector';
+} from './questionDetector.ts';
 
 test('filters short backchannels and filler phrases', () => {
   assert.equal(isBackchannelOrNoise('okay'), true);

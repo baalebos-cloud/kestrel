@@ -36,11 +36,19 @@ service cloud.firestore {
       return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
     }
 
+    // Rules cannot iterate, and list.join() coerces numbers/null to strings
+    // (verified in the emulator), so a variable-length list's element types can
+    // only be spot-checked. Both ends are checked here; full per-element
+    // validation happens on read (sanitizeDatasetEntry, sanitizeSessionRecord).
+    // Users can only write their own documents, so this guards data integrity,
+    // not access.
     function isValidStringList(data, field, maxItems) {
       return !(field in data) || (
         data[field] is list &&
         data[field].size() <= maxItems &&
-        (data[field].size() == 0 || data[field][0] is string)
+        (data[field].size() == 0 || (
+          data[field][0] is string && data[field][data[field].size() - 1] is string
+        ))
       );
     }
 
@@ -48,8 +56,18 @@ service cloud.firestore {
       return !(field in data) || (
         data[field] is list &&
         data[field].size() <= maxItems &&
-        (data[field].size() == 0 || data[field][0] is number)
+        (data[field].size() == 0 || (
+          data[field][0] is number && data[field][data[field].size() - 1] is number
+        ))
       );
+    }
+
+    function isValidMapList(data, field, maxItems) {
+      return data[field] is list &&
+        data[field].size() <= maxItems &&
+        (data[field].size() == 0 || (
+          data[field][0] is map && data[field][data[field].size() - 1] is map
+        ));
     }
 
     // Validation Blueprint: UserAccount
@@ -129,10 +147,8 @@ service cloud.firestore {
         data.company is string && data.company.size() <= 160 &&
         data.role is string && data.role.size() <= 160 &&
         data.notes is string && data.notes.size() <= 8000 &&
-        data.transcript is list && data.transcript.size() <= 300 &&
-        (data.transcript.size() == 0 || data.transcript[0] is map) &&
-        data.answers is list && data.answers.size() <= 100 &&
-        (data.answers.size() == 0 || data.answers[0] is map) &&
+        isValidMapList(data, 'transcript', 300) &&
+        isValidMapList(data, 'answers', 100) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }

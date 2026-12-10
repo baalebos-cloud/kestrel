@@ -11,10 +11,12 @@ import {
   Timestamp,
   updateDoc,
   where,
+  getFirestore,
   writeBatch,
 } from 'firebase/firestore';
 import type { User } from 'firebase/auth';
-import { auth, db, handleFirestoreError, OperationType } from '../firebase';
+import { auth, firebaseApp, handleFirestoreError, OperationType } from '../firebase';
+import firebaseConfig from '../../firebase-applet-config.json';
 import type {
   ChatMessage,
   ConsultingBrief,
@@ -30,6 +32,10 @@ import {
   sanitizeResumeProfile,
 } from './profileSanitizer';
 import { sanitizeDatasetEntry } from './personalDataset';
+import { CLOUD_QUERY_LIMITS, cloudDocKey } from './vaultMerge';
+import { sanitizeCoachingAnswers, sanitizeTranscriptEntries } from './sessionSanitizer';
+
+const db = getFirestore(firebaseApp, firebaseConfig.firestoreDatabaseId);
 
 function stripUndefinedDeep<T>(value: T): T {
   if (Array.isArray(value)) {
@@ -50,7 +56,7 @@ function stripUndefinedDeep<T>(value: T): T {
 }
 
 function sanitizeDocId(rawId: string, fallbackPrefix: string): string {
-  const cleaned = rawId.replace(/[^a-zA-Z0-9_-]/g, '');
+  const cleaned = cloudDocKey(rawId);
   if (cleaned.length >= 1 && cleaned.length <= 120) return cleaned;
   return `${fallbackPrefix}-${Date.now()}`;
 }
@@ -252,7 +258,7 @@ export async function loadCloudDatasetEntries(uid: string): Promise<PersonalData
     const q = query(
       collection(db, 'users', uid, 'datasetEntries'),
       where('ownerId', '==', uid),
-      limit(250)
+      limit(CLOUD_QUERY_LIMITS.datasetEntries)
     );
     const snap = await getDocs(q);
     const list: PersonalDatasetEntry[] = [];
@@ -368,7 +374,7 @@ export async function loadCloudSessions(uid: string): Promise<SavedSession[]> {
     const q = query(
       collection(db, 'users', uid, 'sessions'),
       where('ownerId', '==', uid),
-      limit(60)
+      limit(CLOUD_QUERY_LIMITS.sessions)
     );
     const snap = await getDocs(q);
     const sessions: SavedSession[] = [];
@@ -380,8 +386,8 @@ export async function loadCloudSessions(uid: string): Promise<SavedSession[]> {
         company: String(raw.company || ''),
         role: String(raw.role || ''),
         notes: String(raw.notes || ''),
-        transcript: Array.isArray(raw.transcript) ? raw.transcript : [],
-        answers: Array.isArray(raw.answers) ? raw.answers : [],
+        transcript: sanitizeTranscriptEntries(raw.transcript),
+        answers: sanitizeCoachingAnswers(raw.answers),
         createdAt: timestampToMs(raw.createdAt),
         updatedAt: timestampToMs(raw.updatedAt),
       });
@@ -445,7 +451,7 @@ export async function loadCloudChatMessages(uid: string): Promise<ChatMessage[]>
     const q = query(
       collection(db, 'users', uid, 'chatMessages'),
       where('ownerId', '==', uid),
-      limit(80)
+      limit(CLOUD_QUERY_LIMITS.chatMessages)
     );
     const snap = await getDocs(q);
     const msgs: ChatMessage[] = [];
