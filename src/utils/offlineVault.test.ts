@@ -4,7 +4,7 @@ import {
   buildOfflineCoachingAnswer,
   exportSessionToMarkdown,
   filterSessions,
-} from './offlineVault';
+} from './offlineVault.ts';
 import type { ResumeProfile, SavedSession } from '../types';
 
 const sampleResume: ResumeProfile = {
