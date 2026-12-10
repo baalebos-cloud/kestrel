@@ -11,7 +11,7 @@
  * Redis), and the failure is logged and counted. A Redis outage therefore never
  * takes the API down, and limits never disappear entirely.
  */
-import Redis from 'ioredis';
+import Redis, { type RedisOptions } from 'ioredis';
 import { logger } from './logger.ts';
 import { rateLimitBackendErrors } from './metrics.ts';
 import {
@@ -122,17 +122,26 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
 }
 
 /**
+ * `family: 0` resolves both A and AAAA records. Private networks such as
+ * Railway's (`*.railway.internal`) can be IPv6-only, where an IPv4-only lookup
+ * fails and every request would silently fall back to per-instance limits.
+ * Pinned explicitly so a client-library default change cannot regress it.
+ */
+export const REDIS_CLIENT_OPTIONS: RedisOptions = Object.freeze({
+  family: 0,
+  lazyConnect: false,
+  enableOfflineQueue: false,
+  maxRetriesPerRequest: 0,
+  connectTimeout: 2000,
+  retryStrategy: (attempt: number) => Math.min(attempt * 200, 5000),
+});
+
+/**
  * Connects lazily and never blocks startup: while connecting or reconnecting,
  * commands fail fast (no offline queue) and fall back to local limits.
  */
 export function createRedisRateLimitStore(url: string, commandTimeoutMs: number): RedisTokenBucketStore {
-  const client = new Redis(url, {
-    lazyConnect: false,
-    enableOfflineQueue: false,
-    maxRetriesPerRequest: 0,
-    connectTimeout: 2000,
-    retryStrategy: (attempt) => Math.min(attempt * 200, 5000),
-  });
+  const client = new Redis(url, REDIS_CLIENT_OPTIONS);
   let connectedOnce = false;
   client.on('ready', () => {
     logger.info({ event: connectedOnce ? 'redis_reconnected' : 'redis_connected' }, 'Redis rate limiter connected');

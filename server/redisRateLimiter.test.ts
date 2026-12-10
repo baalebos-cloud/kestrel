@@ -2,7 +2,14 @@ import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import Redis from 'ioredis';
 import { MemoryTokenBucketStore } from './rateLimiter.ts';
-import { RedisTokenBucketStore } from './redisRateLimiter.ts';
+import { REDIS_CLIENT_OPTIONS, RedisTokenBucketStore, createRedisRateLimitStore } from './redisRateLimiter.ts';
+
+describe('Redis client options', () => {
+  it('resolves IPv4 and IPv6 so IPv6-only private networks (Railway) connect', () => {
+    assert.equal(REDIS_CLIENT_OPTIONS.family, 0);
+    assert.equal(REDIS_CLIENT_OPTIONS.enableOfflineQueue, false);
+  });
+});
 
 describe('RedisTokenBucketStore fallback', () => {
   it('decides locally when Redis rejects, so limits still apply', async () => {
@@ -88,6 +95,25 @@ describe('RedisTokenBucketStore against Redis', { skip: REDIS_TEST_URL ? false :
     assert.equal((await store.consume('refill', rule)).allowed, false);
     await new Promise((r) => setTimeout(r, 450));
     assert.equal((await store.consume('refill', rule)).allowed, true);
+  });
+
+  it('connects through the production client factory by hostname', async () => {
+    const url = REDIS_TEST_URL!.replace('127.0.0.1', 'localhost');
+    const store = createRedisRateLimitStore(url, 1000);
+    try {
+      // The client connects in the background; early calls may be decided
+      // locally. Pass once any call is answered by Redis itself.
+      let answeredByRedis = false;
+      for (let i = 0; i < 30 && !answeredByRedis; i++) {
+        const before = store.fallback.size;
+        await store.consume(`factory:${i}`, { max: 5, windowMs: 60_000 });
+        answeredByRedis = store.fallback.size === before;
+        if (!answeredByRedis) await new Promise((r) => setTimeout(r, 100));
+      }
+      assert.ok(answeredByRedis, 'never reached Redis by hostname; every call fell back to local limits');
+    } finally {
+      await store.close();
+    }
   });
 
   it('expires idle buckets once they would be full', async () => {
