@@ -1,3 +1,5 @@
+import { AuditRequestSchema, ChatRequestSchema, DetectQuestionRequestSchema, TranscribeRequestSchema } from '../../src/shared/apiSchemas.ts';
+import { validateBody } from '../validate.ts';
 import { ProviderCooldownError, ProviderNotConfiguredError } from '../../src/utils/providerErrors.ts';
 import { MODELS } from '../config.ts';
 import { ThinkingLevel, Type } from '@google/genai';
@@ -46,7 +48,7 @@ import { buildResumeContextBlock, type ResumePayload } from '../prompts/resumeCo
 
 export function registerInterviewRoutes(app: Express): void {
   // 2. Automatic Question Detection from Rolling Audio Transcript (gemini-3.1-flash-lite + Groq/OpenAI fallback)
-  app.post('/api/interview/detect-question', async (req, res) => {
+  app.post('/api/interview/detect-question', validateBody(DetectQuestionRequestSchema), async (req, res) => {
     try {
       const { transcriptWindow, recentlyAnswered } = req.body as {
         transcriptWindow?: string;
@@ -123,7 +125,7 @@ export function registerInterviewRoutes(app: Express): void {
   });
 
   // 3c. Calibrated Async Rubric Audit via gemini-decision-1 (v1beta, zero output tokens)
-  app.post('/api/interview/audit', async (req, res) => {
+  app.post('/api/interview/audit', validateBody(AuditRequestSchema), async (req, res) => {
     try {
       const {
         question,
@@ -212,7 +214,7 @@ export function registerInterviewRoutes(app: Express): void {
   });
 
   // 4. Audio Transcription Endpoint using gemini-3.5-transcribe with Groq/OpenAI Whisper fallback
-  app.post('/api/interview/transcribe', async (req, res) => {
+  app.post('/api/interview/transcribe', validateBody(TranscribeRequestSchema), async (req, res) => {
     try {
       const { audioBase64, mimeType = 'audio/webm' } = req.body as {
         audioBase64?: string;
@@ -299,7 +301,7 @@ export function registerInterviewRoutes(app: Express): void {
   });
 
   // 5. Multi-Turn Interview & Consulting Coaching Chat
-  app.post('/api/interview/chat', async (req, res) => {
+  app.post('/api/interview/chat', validateBody(ChatRequestSchema), async (req, res) => {
     try {
       const {
         history = [],

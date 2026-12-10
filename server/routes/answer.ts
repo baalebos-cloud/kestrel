@@ -1,3 +1,5 @@
+import { AnswerRequestSchema, AnswerStreamRequestSchema } from '../../src/shared/apiSchemas.ts';
+import { validateBody } from '../validate.ts';
 import { ProviderCooldownError, ProviderNotConfiguredError } from '../../src/utils/providerErrors.ts';
 import { MODELS } from '../config.ts';
 import { ThinkingLevel } from '@google/genai';
@@ -37,7 +39,7 @@ import { buildResumeContextBlock, type ResumePayload } from '../prompts/resumeCo
 export function registerAnswerRoutes(app: Express): void {
   // 3. Real-Time Interview & Consulting Answer Generation
   // Low-latency mode uses gemini-3.1-flash-lite; Deep Thinking mode uses gemini-4-hydrogen with ThinkingLevel.HIGH (no maxOutputTokens)
-  app.post('/api/interview/answer', async (req, res) => {
+  app.post('/api/interview/answer', validateBody(AnswerRequestSchema), async (req, res) => {
     try {
       const {
         question,
@@ -217,7 +219,7 @@ ${categoryInstructions}`;
   });
 
   // 3b. Real-Time Streaming Teleprompter Answer (SSE) — Gemini primary with Groq -> OpenAI instant fallback
-  app.post('/api/interview/answer-stream', async (req, res) => {
+  app.post('/api/interview/answer-stream', validateBody(AnswerStreamRequestSchema), async (req, res) => {
     const {
       question,
       mode = 'auto',

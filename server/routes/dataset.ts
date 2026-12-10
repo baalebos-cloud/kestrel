@@ -1,3 +1,5 @@
+import { DatasetContextRequestSchema, DatasetEmbedRequestSchema } from '../../src/shared/apiSchemas.ts';
+import { validateBody } from '../validate.ts';
 import { safeTrimmedString } from '../../src/utils/profileSanitizer.ts';
 import {
   buildEntrySearchableText,
@@ -20,7 +22,7 @@ import {
 export function registerDatasetRoutes(app: Express): void {
   // Personal dataset context sync: uploaded once per change, then referenced by
   // fingerprint from answer/chat requests instead of re-sent with every question.
-  app.put('/api/dataset/context', (req, res) => {
+  app.put('/api/dataset/context', validateBody(DatasetContextRequestSchema), (req, res) => {
     const { fingerprint, entries } = (req.body || {}) as {
       fingerprint?: unknown;
       entries?: unknown;
@@ -45,7 +47,7 @@ export function registerDatasetRoutes(app: Express): void {
   });
 
   // 0. Personal Dataset Batch Vectorization via gemini-embedding-2
-  app.post('/api/dataset/embed', async (req, res) => {
+  app.post('/api/dataset/embed', validateBody(DatasetEmbedRequestSchema), async (req, res) => {
     try {
       const { entries } = req.body as {
         entries?: Array<{ id?: string; text?: string } | Record<string, unknown>>;

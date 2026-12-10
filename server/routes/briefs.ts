@@ -1,3 +1,5 @@
+import { ConsultingPrepRequestSchema, JobParseRequestSchema } from '../../src/shared/apiSchemas.ts';
+import { validateBody } from '../validate.ts';
 import { MODELS } from '../config.ts';
 import { ThinkingLevel, Type } from '@google/genai';
 import { isSafePublicUrl, normalizeUrlInput } from '../../src/utils/linkImporter.ts';
@@ -14,7 +16,7 @@ import { fetchPublicHtmlText } from '../importers.ts';
 
 export function registerBriefRoutes(app: Express): void {
   // 1c. Consulting Call Brief & Rate Prep Synthesizer
-  app.post('/api/consulting/prep', async (req, res) => {
+  app.post('/api/consulting/prep', validateBody(ConsultingPrepRequestSchema), async (req, res) => {
     try {
       const { rawBrief, clientTopic, targetCompanies, hourlyRate, resume } = req.body as {
         rawBrief?: string;
@@ -153,7 +155,7 @@ Rules:
   });
 
   // 1d. Job Description Parser & Role-Tailoring Synthesizer (text, PDF, or public URL)
-  app.post('/api/job/parse', async (req, res) => {
+  app.post('/api/job/parse', validateBody(JobParseRequestSchema), async (req, res) => {
     try {
       const { rawText, fileBase64, mimeType, jobUrl, jobTitle, companyName, resume } =
         req.body as {

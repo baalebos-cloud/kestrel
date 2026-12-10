@@ -1,3 +1,5 @@
+import { ImportLinksRequestSchema, ResumeParseRequestSchema } from '../../src/shared/apiSchemas.ts';
+import { validateBody } from '../validate.ts';
 import { MODELS } from '../config.ts';
 import { ThinkingLevel, Type } from '@google/genai';
 import {
@@ -34,7 +36,7 @@ import {
 
 export function registerResumeRoutes(app: Express): void {
   // 1. Resume Parsing (fast extraction with gemini-3.1-flash-lite, supports plain text & PDF inlineData)
-  app.post('/api/resume/parse', async (req, res) => {
+  app.post('/api/resume/parse', validateBody(ResumeParseRequestSchema), async (req, res) => {
     try {
       const { rawText, fileBase64, mimeType, targetRole } = req.body as {
         rawText?: string;
@@ -202,7 +204,7 @@ export function registerResumeRoutes(app: Express): void {
   });
 
   // 1b. Import Candidate Context from GitHub Profile/Repos & Portfolio URLs
-  app.post('/api/resume/import-links', async (req, res) => {
+  app.post('/api/resume/import-links', validateBody(ImportLinksRequestSchema), async (req, res) => {
     try {
       const { githubUrl, portfolioUrl, extraLinks, targetRole } = req.body as {
         githubUrl?: string;
