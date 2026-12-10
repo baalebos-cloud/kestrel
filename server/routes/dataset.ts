@@ -10,7 +10,7 @@ import {
 } from '../../src/utils/datasetFingerprint.ts';
 import type { Express } from 'express';
 import { embedTextsWithGemini, hasGeminiKey } from '../llm/gemini.ts';
-import { formatGeminiError } from '../errors.ts';
+import { toClientError } from '../errors.ts';
 import {
   MAX_DATASET_ENTRIES,
   sanitiseDatasetPayload,
@@ -81,8 +81,8 @@ export function registerDatasetRoutes(app: Express): void {
         modelUsed,
       });
     } catch (err) {
-      const { status, message } = formatGeminiError(err);
-      res.status(status).json({ error: message });
+      const { status, code, message } = toClientError(err, '/api/dataset/embed');
+      res.status(status).json({ error: message, code });
     }
   });
 }

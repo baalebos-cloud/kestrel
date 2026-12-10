@@ -1,3 +1,5 @@
+import { ProviderCooldownError, ProviderNotConfiguredError } from '../../src/utils/providerErrors.ts';
+import { MODELS } from '../config.ts';
 import { ThinkingLevel } from '@google/genai';
 import {
   buildConsultingContextBlock,
@@ -24,7 +26,7 @@ import {
   runTextWithGeminiOrFallback,
 } from '../llm/gemini.ts';
 import { safeParseJsonServer } from '../llm/json.ts';
-import { formatGeminiError } from '../errors.ts';
+import { toClientError } from '../errors.ts';
 import {
   retrieveDatasetContextForPrompt,
   DATASET_RESYNC_RESPONSE,
@@ -128,8 +130,8 @@ Return a single compact JSON object with keys:
 - "coachingTips": array of 1-2 short strings
 ${categoryInstructions}`;
 
-      const primaryModel = deepThinking ? 'gemini-4-hydrogen' : 'gemini-3.1-flash-lite';
-      const fallbackModel = deepThinking ? 'gemini-3.1-flash-lite' : 'gemini-4-hydrogen';
+      const primaryModel = deepThinking ? MODELS.reasoning : MODELS.fast;
+      const fallbackModel = deepThinking ? MODELS.fast : MODELS.reasoning;
 
       const reqAbort = new AbortController();
       res.on('close', () => {
@@ -149,9 +151,9 @@ ${categoryInstructions}`;
                 contents: promptText,
                 config: {
                   abortSignal: signal,
-                  ...(deepThinking && modelToUse === 'gemini-4-hydrogen'
+                  ...(deepThinking && modelToUse === MODELS.reasoning
                     ? { thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH } }
-                    : modelToUse === 'gemini-3.1-flash-lite'
+                    : modelToUse === MODELS.fast
                     ? {
                         thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
                         maxOutputTokens: 1500,
@@ -209,8 +211,8 @@ ${categoryInstructions}`;
         deepThinking,
       });
     } catch (err) {
-      const { status, message } = formatGeminiError(err);
-      res.status(status).json({ error: message });
+      const { status, code, message } = toClientError(err, '/api/interview/answer');
+      res.status(status).json({ error: message, code });
     }
   });
 
@@ -306,8 +308,8 @@ ${categoryInstructions}`;
           ? `\nRecent context:\n${conversationContext.slice(-3).join('\n')}`
           : '';
 
-      const primaryModel = deepThinking ? 'gemini-4-hydrogen' : 'gemini-3.1-flash-lite';
-      const fallbackModel = deepThinking ? 'gemini-3.1-flash-lite' : 'gemini-4-hydrogen';
+      const primaryModel = deepThinking ? MODELS.reasoning : MODELS.fast;
+      const fallbackModel = deepThinking ? MODELS.fast : MODELS.reasoning;
 
       const categoryInstructions =
         resolvedCategory === 'technical'
@@ -378,9 +380,9 @@ ${META_MARKER}
                 contents: unifiedPrompt,
                 config: {
                   abortSignal: combinedController.signal,
-                  ...(deepThinking && modelToUse === 'gemini-4-hydrogen'
+                  ...(deepThinking && modelToUse === MODELS.reasoning
                     ? { thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH } }
-                    : modelToUse === 'gemini-3.1-flash-lite'
+                    : modelToUse === MODELS.fast
                     ? {
                         thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
                         maxOutputTokens: 780,
@@ -484,14 +486,14 @@ ${META_MARKER}
           geminiCooldown.recordPrimaryFailure(geminiErr, hasExternalFallback);
         }
       } else if (!hasGeminiKey()) {
-        lastGeminiErr = new Error('GEMINI_API_KEY is not configured in the environment.');
+        lastGeminiErr = new ProviderNotConfiguredError('GEMINI_API_KEY is not configured in the environment.');
       } else {
-        lastGeminiErr = new Error('Gemini cooldown active; routing directly to fallback provider.');
+        lastGeminiErr = new ProviderCooldownError('Gemini cooldown active; routing directly to fallback provider.');
       }
 
       if (!geminiSucceeded && !clientClosed) {
         if (!hasExternalFallback) {
-          throw lastGeminiErr ?? new Error('GEMINI_API_KEY is not configured in the environment.');
+          throw lastGeminiErr ?? new ProviderNotConfiguredError('GEMINI_API_KEY is not configured in the environment.');
         }
 
         sendEvent('ping', { stage: `fallback_${fallbackProviders[0].id}` });
@@ -576,8 +578,8 @@ ${META_MARKER}
         if (!res.writableEnded) res.end();
         return;
       }
-      const { message } = formatGeminiError(err);
-      sendEvent('error', { error: message });
+      const { code, message } = toClientError(err, '/api/interview/answer-stream');
+      sendEvent('error', { error: message, code });
       if (!res.writableEnded) res.end();
     } finally {
       clearInterval(pingTimer);

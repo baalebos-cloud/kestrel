@@ -1,3 +1,4 @@
+import { config } from './config.ts';
 import express from 'express';
 import { isSampleDatasetEntry, sanitizeDatasetEntry } from '../src/utils/personalDataset.ts';
 import {
@@ -73,7 +74,7 @@ export function sanitiseDatasetPayload(raw: unknown): PersonalDatasetEntry[] {
 }
 
 export const datasetCache = new DatasetContextCache({
-  maxBytes: (Number.parseInt(process.env.DATASET_CACHE_MAX_MB || '', 10) || 256) * 1024 * 1024,
+  maxBytes: config.datasetCacheMaxBytes,
 });
 setInterval(() => datasetCache.sweep(), 10 * 60_000).unref();
 

@@ -1,3 +1,4 @@
+import { MODELS } from '../config.ts';
 import { ThinkingLevel, Type } from '@google/genai';
 import {
   isSafePublicUrl,
@@ -24,7 +25,7 @@ import {
   runTextWithGeminiOrFallback,
 } from '../llm/gemini.ts';
 import { safeParseJsonServer } from '../llm/json.ts';
-import { formatGeminiError } from '../errors.ts';
+import { toClientError } from '../errors.ts';
 import {
   fetchPublicHtmlText,
   fetchGitHubUserContext,
@@ -100,8 +101,8 @@ export function registerResumeRoutes(app: Express): void {
           geminiFn: () => {
             const ai = getAiClient();
             return withModelFailover(
-              'gemini-3.1-flash-lite',
-              'gemini-4-hydrogen',
+              MODELS.fast,
+              MODELS.reasoning,
               (modelToUse, signal) =>
                 ai.models.generateContent({
                   model: modelToUse,
@@ -110,7 +111,7 @@ export function registerResumeRoutes(app: Express): void {
                     abortSignal: signal,
                     thinkingConfig: {
                       thinkingLevel:
-                        modelToUse === 'gemini-3.1-flash-lite'
+                        modelToUse === MODELS.fast
                           ? ThinkingLevel.MINIMAL
                           : ThinkingLevel.LOW,
                     },
@@ -195,8 +196,8 @@ export function registerResumeRoutes(app: Express): void {
         modelUsed,
       });
     } catch (err) {
-      const { status, message } = formatGeminiError(err);
-      res.status(status).json({ error: message });
+      const { status, code, message } = toClientError(err, '/api/resume/parse');
+      res.status(status).json({ error: message, code });
     }
   });
 
@@ -311,8 +312,8 @@ export function registerResumeRoutes(app: Express): void {
         try {
           const ai = getAiClient();
           const urlCtxRes = await withModelFailover(
-            'gemini-4-hydrogen',
-            'gemini-3.1-flash-lite',
+            MODELS.reasoning,
+            MODELS.fast,
             (modelToUse, signal) =>
               ai.models.generateContent({
                 model: modelToUse,
@@ -378,8 +379,8 @@ export function registerResumeRoutes(app: Express): void {
           geminiFn: () => {
             const ai = getAiClient();
             return withModelFailover(
-              'gemini-3.1-flash-lite',
-              'gemini-4-hydrogen',
+              MODELS.fast,
+              MODELS.reasoning,
               (modelToUse, signal) =>
                 ai.models.generateContent({
                   model: modelToUse,
@@ -388,11 +389,11 @@ export function registerResumeRoutes(app: Express): void {
                     abortSignal: signal,
                     thinkingConfig: {
                       thinkingLevel:
-                        modelToUse === 'gemini-3.1-flash-lite'
+                        modelToUse === MODELS.fast
                           ? ThinkingLevel.MINIMAL
                           : ThinkingLevel.LOW,
                     },
-                    ...(modelToUse === 'gemini-3.1-flash-lite' ? { maxOutputTokens: 1600 } : {}),
+                    ...(modelToUse === MODELS.fast ? { maxOutputTokens: 1600 } : {}),
                     systemInstruction:
                       'Return strictly valid, compact JSON matching the schema. Only state facts present in the provided sources. Never leave project impact empty.',
                     responseMimeType: 'application/json',
@@ -530,8 +531,8 @@ export function registerResumeRoutes(app: Express): void {
         modelUsed: finalModelUsed,
       });
     } catch (err) {
-      const { status, message } = formatGeminiError(err);
-      res.status(status).json({ error: message });
+      const { status, code, message } = toClientError(err, '/api/resume/import-links');
+      res.status(status).json({ error: message, code });
     }
   });
 }

@@ -1,3 +1,4 @@
+import { MODELS } from '../config.ts';
 import { ThinkingLevel, Type } from '@google/genai';
 import { isSafePublicUrl, normalizeUrlInput } from '../../src/utils/linkImporter.ts';
 import { normalizeStringList, safeTrimmedString } from '../../src/utils/profileSanitizer.ts';
@@ -7,7 +8,7 @@ import { getConfiguredFallbackProviders } from '../../src/utils/llmFallback.ts';
 import type { Express } from 'express';
 import { getAiClient, runTextWithGeminiOrFallback } from '../llm/gemini.ts';
 import { safeParseJsonServer } from '../llm/json.ts';
-import { formatGeminiError } from '../errors.ts';
+import { toClientError } from '../errors.ts';
 import { buildResumeContextBlock, type ResumePayload } from '../prompts/resumeContext.ts';
 import { fetchPublicHtmlText } from '../importers.ts';
 
@@ -59,8 +60,8 @@ Rules:
         geminiFn: () => {
           const ai = getAiClient();
           return withModelFailover(
-            'gemini-3.1-flash-lite',
-            'gemini-4-hydrogen',
+            MODELS.fast,
+            MODELS.reasoning,
             (modelToUse, signal) =>
               ai.models.generateContent({
                 model: modelToUse,
@@ -69,11 +70,11 @@ Rules:
                   abortSignal: signal,
                   thinkingConfig: {
                     thinkingLevel:
-                      modelToUse === 'gemini-3.1-flash-lite'
+                      modelToUse === MODELS.fast
                         ? ThinkingLevel.MINIMAL
                         : ThinkingLevel.LOW,
                   },
-                  ...(modelToUse === 'gemini-3.1-flash-lite' ? { maxOutputTokens: 1600 } : {}),
+                  ...(modelToUse === MODELS.fast ? { maxOutputTokens: 1600 } : {}),
                   systemInstruction:
                     'Return strictly valid, compact JSON matching the schema for expert-network and technical consulting call preparation.',
                   responseMimeType: 'application/json',
@@ -146,8 +147,8 @@ Rules:
         modelUsed,
       });
     } catch (err) {
-      const { status, message } = formatGeminiError(err);
-      res.status(status).json({ error: message });
+      const { status, code, message } = toClientError(err, '/api/consulting/prep');
+      res.status(status).json({ error: message, code });
     }
   });
 
@@ -234,8 +235,8 @@ Rules:
         geminiFn: () => {
           const ai = getAiClient();
           return withModelFailover(
-            'gemini-3.1-flash-lite',
-            'gemini-4-hydrogen',
+            MODELS.fast,
+            MODELS.reasoning,
             (modelToUse, signal) =>
               ai.models.generateContent({
                 model: modelToUse,
@@ -244,11 +245,11 @@ Rules:
                   abortSignal: signal,
                   thinkingConfig: {
                     thinkingLevel:
-                      modelToUse === 'gemini-3.1-flash-lite'
+                      modelToUse === MODELS.fast
                         ? ThinkingLevel.MINIMAL
                         : ThinkingLevel.LOW,
                   },
-                  ...(modelToUse === 'gemini-3.1-flash-lite' ? { maxOutputTokens: 1800 } : {}),
+                  ...(modelToUse === MODELS.fast ? { maxOutputTokens: 1800 } : {}),
                   systemInstruction:
                     'Return strictly valid JSON matching the schema. Extract only factual requirements from the provided job description.',
                   responseMimeType: 'application/json',
@@ -335,8 +336,8 @@ Rules:
         modelUsed,
       });
     } catch (err) {
-      const { status, message } = formatGeminiError(err);
-      res.status(status).json({ error: message });
+      const { status, code, message } = toClientError(err, '/api/job/parse');
+      res.status(status).json({ error: message, code });
     }
   });
 }

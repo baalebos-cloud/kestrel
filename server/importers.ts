@@ -1,3 +1,4 @@
+import { config } from './config.ts';
 import {
   extractReadableHtmlText,
   isSafePublicUrl,
@@ -5,25 +6,33 @@ import {
 } from '../src/utils/linkImporter.ts';
 import { readTextCapped, safeFetch, UnsafeUrlError } from './safeFetch.ts';
 
+// GITHUB_TOKEN (optional, read-only public scope is enough) lifts the 60 req/h
+// unauthenticated limit, which shared Cloud Run egress IPs exhaust quickly.
+const githubToken = process.env.GITHUB_TOKEN?.trim();
+const githubAuthHeader: Record<string, string> = githubToken
+  ? { Authorization: `Bearer ${githubToken}` }
+  : {};
+
 export const GITHUB_FETCH_HEADERS = {
-  'User-Agent': 'kestrel-interview-copilot',
+  'User-Agent': config.userAgent,
+  ...githubAuthHeader,
   Accept: 'application/vnd.github+json',
 };
 
 // r.jina.ai renders JS-heavy pages server-side. It receives the user's URL, so
 // it can be switched off with READER_PROXY_ENABLED=false for stricter privacy.
-export const readerProxyEnabled = (process.env.READER_PROXY_ENABLED || 'true').trim().toLowerCase() !== 'false';
+export const readerProxyEnabled = config.readerProxyEnabled;
 
 export async function fetchReadableViaJina(url: string): Promise<string> {
   if (!readerProxyEnabled || !isSafePublicUrl(url)) return '';
   try {
     const res = await fetch(`https://r.jina.ai/${url}`, {
       headers: {
-        'User-Agent': 'KestrelInterviewCopilot/1.0',
+        'User-Agent': config.userAgent,
         Accept: 'text/plain, text/markdown;q=0.9',
         'X-Return-Format': 'markdown',
       },
-      signal: AbortSignal.timeout(8000),
+      signal: AbortSignal.timeout(config.timeouts.readerFetchMs),
     });
     if (!res.ok) return '';
     const text = (await readTextCapped(res, 1024 * 1024))
@@ -48,7 +57,7 @@ export async function fetchPublicHtmlText(
         Accept: 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8',
         'Accept-Language': 'en-US,en;q=0.9',
       },
-      signal: AbortSignal.timeout(7000),
+      signal: AbortSignal.timeout(config.timeouts.pageFetchMs),
     });
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}`);
@@ -106,7 +115,7 @@ export async function fetchGitHubUserContext(
     const [userRes, page1Res] = await Promise.all([
       fetch(`https://api.github.com/users/${encodeURIComponent(owner)}`, {
         headers: GITHUB_FETCH_HEADERS,
-        signal: AbortSignal.timeout(8000),
+        signal: AbortSignal.timeout(config.timeouts.githubApiMs),
       }),
       fetch(
         `https://api.github.com/users/${encodeURIComponent(
@@ -114,7 +123,7 @@ export async function fetchGitHubUserContext(
         )}/repos?sort=updated&per_page=100&page=1&type=owner`,
         {
           headers: GITHUB_FETCH_HEADERS,
-          signal: AbortSignal.timeout(8000),
+          signal: AbortSignal.timeout(config.timeouts.githubApiMs),
         }
       ),
     ]);
@@ -161,7 +170,7 @@ export async function fetchGitHubUserContext(
           )}/repos?sort=updated&per_page=100&page=${pageNum}&type=owner`,
           {
             headers: GITHUB_FETCH_HEADERS,
-            signal: AbortSignal.timeout(6000),
+            signal: AbortSignal.timeout(config.timeouts.githubSecondaryMs),
           }
         ).catch(() => null);
         if (!nextRes || !nextRes.ok) break;
@@ -207,10 +216,10 @@ export async function fetchGitHubUserContext(
             )}/readme`,
             {
               headers: {
-                'User-Agent': 'kestrel-interview-copilot',
+                ...GITHUB_FETCH_HEADERS,
                 Accept: 'application/vnd.github.raw+json',
               },
-              signal: AbortSignal.timeout(3500),
+              signal: AbortSignal.timeout(config.timeouts.githubReadmeFanoutMs),
             }
           );
           if (!rRes.ok) return null;
@@ -316,16 +325,16 @@ export async function fetchGitHubRepoContext(
     const [repoRes, readmeRes] = await Promise.all([
       fetch(`https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`, {
         headers: GITHUB_FETCH_HEADERS,
-        signal: AbortSignal.timeout(8000),
+        signal: AbortSignal.timeout(config.timeouts.githubApiMs),
       }),
       fetch(
         `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/readme`,
         {
           headers: {
-            'User-Agent': 'kestrel-interview-copilot',
+            ...GITHUB_FETCH_HEADERS,
             Accept: 'application/vnd.github.raw+json',
           },
-          signal: AbortSignal.timeout(6000),
+          signal: AbortSignal.timeout(config.timeouts.githubSecondaryMs),
         }
       ),
     ]);

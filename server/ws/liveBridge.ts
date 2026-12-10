@@ -1,3 +1,4 @@
+import { MODELS } from '../config.ts';
 import http from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
 import { GoogleGenAI, LiveServerMessage, Modality } from '@google/genai';
@@ -11,7 +12,7 @@ import {
 } from '../wsGuard.ts';
 import { getAuthPolicy, verifyBearerToken } from '../auth.ts';
 import { getAiClient } from '../llm/gemini.ts';
-import { formatGeminiError } from '../errors.ts';
+import { toClientError } from '../errors.ts';
 
 export function attachLiveBridge(server: http.Server): void {
   // WebSocket Bridges for Live API (gemini-3.8-live & gemini-3.5-transcribe-live)
@@ -83,7 +84,7 @@ export function attachLiveBridge(server: http.Server): void {
     const ai = getAiClient('v1beta');
     if (isTranscribeOnly) {
       return ai.live.connect({
-        model: 'gemini-3.5-transcribe-live',
+        model: MODELS.transcribeLive,
         config: {
           responseModalities: [Modality.TEXT],
           inputAudioTranscription: {
@@ -111,7 +112,7 @@ export function attachLiveBridge(server: http.Server): void {
       });
     }
     return ai.live.connect({
-      model: 'gemini-3.8-live',
+      model: MODELS.live,
       config: {
         responseModalities: [Modality.AUDIO],
         inputAudioTranscription: {},
@@ -296,11 +297,11 @@ export function attachLiveBridge(server: http.Server): void {
       session = opened;
       sendJson(clientWs, {
         type: 'ready',
-        model: isTranscribeOnly ? 'gemini-3.5-transcribe-live' : 'gemini-3.8-live',
+        model: isTranscribeOnly ? MODELS.transcribeLive : MODELS.live,
       });
     } catch (err) {
-      const { message } = formatGeminiError(err);
-      sendJson(clientWs, { type: 'error', message });
+      const { code, message } = toClientError(err, 'ws/live');
+      sendJson(clientWs, { type: 'error', message, code });
       shutdown(1011, 'Upstream connect failed');
     }
   });

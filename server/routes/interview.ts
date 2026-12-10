@@ -1,3 +1,5 @@
+import { ProviderCooldownError, ProviderNotConfiguredError } from '../../src/utils/providerErrors.ts';
+import { MODELS } from '../config.ts';
 import { ThinkingLevel, Type } from '@google/genai';
 import { buildConsultingContextBlock } from '../../src/utils/consultingPrep.ts';
 import { buildJobDescriptionContextBlock } from '../../src/utils/jobDescription.ts';
@@ -34,7 +36,7 @@ import {
   runTextWithGeminiOrFallback,
 } from '../llm/gemini.ts';
 import { safeParseJsonServer } from '../llm/json.ts';
-import { formatGeminiError } from '../errors.ts';
+import { toClientError } from '../errors.ts';
 import {
   retrieveDatasetContextForPrompt,
   DATASET_RESYNC_RESPONSE,
@@ -65,8 +67,8 @@ export function registerInterviewRoutes(app: Express): void {
         geminiFn: () => {
           const ai = getAiClient();
           return withModelFailover(
-            'gemini-3.1-flash-lite',
-            'gemini-4-hydrogen',
+            MODELS.fast,
+            MODELS.reasoning,
             (modelToUse, signal) =>
               ai.models.generateContent({
                 model: modelToUse,
@@ -75,11 +77,11 @@ export function registerInterviewRoutes(app: Express): void {
                   abortSignal: signal,
                   thinkingConfig: {
                     thinkingLevel:
-                      modelToUse === 'gemini-3.1-flash-lite'
+                      modelToUse === MODELS.fast
                         ? ThinkingLevel.MINIMAL
                         : ThinkingLevel.LOW,
                   },
-                  ...(modelToUse === 'gemini-3.1-flash-lite' ? { maxOutputTokens: 120 } : {}),
+                  ...(modelToUse === MODELS.fast ? { maxOutputTokens: 120 } : {}),
                   systemInstruction:
                     'Be conservative against filler chatter ("okay", "sounds good", "can you hear me?"). Only flag hasNewQuestion=true when a real interview question or technical prompt is clear and complete.',
                   responseMimeType: 'application/json',
@@ -115,8 +117,8 @@ export function registerInterviewRoutes(app: Express): void {
       }>(rawDetectText, { hasNewQuestion: false });
       res.json(parsed);
     } catch (err) {
-      const { status, message } = formatGeminiError(err);
-      res.status(status).json({ error: message });
+      const { status, code, message } = toClientError(err, '/api/interview/detect-question');
+      res.status(status).json({ error: message, code });
     }
   });
 
@@ -171,7 +173,7 @@ export function registerInterviewRoutes(app: Express): void {
 
       const decisionsAi = getAiClient('v1beta');
       const result = await decisionsAi.decisions.create({
-        model: 'gemini-decision-1',
+        model: MODELS.audit,
         input: buildRubricAuditInput({
           question: question.trim(),
           category,
@@ -196,7 +198,7 @@ export function registerInterviewRoutes(app: Express): void {
         answers: result.answers as unknown as RawDecisionAnswersMap,
         spokenAnswer: spokenAnswer.trim(),
         matchedEntries: safeMatched,
-        modelUsed: 'gemini-decision-1',
+        modelUsed: MODELS.audit,
       });
 
       res.json({
@@ -204,8 +206,8 @@ export function registerInterviewRoutes(app: Express): void {
         totalOutputTokens: result.usage?.total_output_tokens ?? 0,
       });
     } catch (err) {
-      const { status, message } = formatGeminiError(err);
-      res.status(status).json({ error: message });
+      const { status, code, message } = toClientError(err, '/api/interview/audit');
+      res.status(status).json({ error: message, code });
     }
   });
 
@@ -230,8 +232,8 @@ export function registerInterviewRoutes(app: Express): void {
         try {
           const ai = getAiClient('v1beta');
           const { result: response, modelUsed } = await withModelFailover(
-            'gemini-3.5-transcribe',
-            'gemini-3.1-flash-lite',
+            MODELS.transcribe,
+            MODELS.fast,
             (modelToUse, signal) =>
               ai.models.generateContent({
                 model: modelToUse,
@@ -270,9 +272,9 @@ export function registerInterviewRoutes(app: Express): void {
           geminiCooldown.recordPrimaryFailure(err, hasExternalFallback);
         }
       } else if (!hasGeminiKey()) {
-        lastGeminiErr = new Error('GEMINI_API_KEY is not configured in the environment.');
+        lastGeminiErr = new ProviderNotConfiguredError('GEMINI_API_KEY is not configured in the environment.');
       } else {
-        lastGeminiErr = new Error('Gemini cooldown active; routing audio to fallback provider.');
+        lastGeminiErr = new ProviderCooldownError('Gemini cooldown active; routing audio to fallback provider.');
       }
 
       if (
@@ -291,8 +293,8 @@ export function registerInterviewRoutes(app: Express): void {
 
       throw lastGeminiErr;
     } catch (err) {
-      const { status, message } = formatGeminiError(err);
-      res.status(status).json({ error: message });
+      const { status, code, message } = toClientError(err, '/api/interview/transcribe');
+      res.status(status).json({ error: message, code });
     }
   });
 
@@ -334,8 +336,8 @@ export function registerInterviewRoutes(app: Express): void {
             Boolean(safeTrimmedString(resume.summary)) ||
             Boolean(safeTrimmedString(resume.rawText)))
       );
-      const primaryModel = deepThinking ? 'gemini-4-hydrogen' : 'gemini-3.1-flash-lite';
-      const fallbackModel = deepThinking ? 'gemini-3.1-flash-lite' : 'gemini-4-hydrogen';
+      const primaryModel = deepThinking ? MODELS.reasoning : MODELS.fast;
+      const fallbackModel = deepThinking ? MODELS.fast : MODELS.reasoning;
       const resumeBlock = buildResumeContextBlock(resume);
       const consultingBlock = isConsulting ? buildConsultingContextBlock(consultingBrief) : '';
       const jdBlock = !isConsulting ? buildJobDescriptionContextBlock(jobDescription) : '';
@@ -381,9 +383,9 @@ export function registerInterviewRoutes(app: Express): void {
                 history: chatHistory,
                 config: {
                   abortSignal: signal,
-                  ...(deepThinking && modelToUse === 'gemini-4-hydrogen'
+                  ...(deepThinking && modelToUse === MODELS.reasoning
                     ? { thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH } }
-                    : modelToUse === 'gemini-3.1-flash-lite'
+                    : modelToUse === MODELS.fast
                     ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } }
                     : { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }),
                   systemInstruction,
@@ -415,8 +417,8 @@ export function registerInterviewRoutes(app: Express): void {
         deepThinking,
       });
     } catch (err) {
-      const { status, message } = formatGeminiError(err);
-      res.status(status).json({ error: message });
+      const { status, code, message } = toClientError(err, '/api/interview/chat');
+      res.status(status).json({ error: message, code });
     }
   });
 }

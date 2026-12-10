@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import { config } from './server/config.ts';
 import express from 'express';
 import http from 'http';
 import path from 'path';
@@ -19,14 +20,12 @@ import { registerAnswerRoutes } from './server/routes/answer.ts';
 import { registerInterviewRoutes } from './server/routes/interview.ts';
 import { attachLiveBridge } from './server/ws/liveBridge.ts';
 
-const PORT = Number(process.env.PORT || 3000);
-
 async function createApp() {
   const app = express();
   app.disable('x-powered-by');
   // Cloud Run / load balancers append the client IP to X-Forwarded-For; trust
   // exactly that many hops so req.ip cannot be spoofed by the client.
-  app.set('trust proxy', Number.parseInt(process.env.TRUST_PROXY_HOPS || '1', 10) || 0);
+  app.set('trust proxy', config.trustProxyHops);
 
   // Body limits sized per route instead of one global 15 MB allowance.
   const largeUploadJson = express.json({ limit: '15mb' }); // base64 PDFs / audio
@@ -75,7 +74,7 @@ async function createApp() {
   // Per-user (or per-IP when auth is disabled in dev) budgets on every paid AI
   // route. RATE_LIMIT_SCALE multiplies all budgets (e.g. 2 doubles them).
   const rateLimitStore = new MemoryTokenBucketStore();
-  const rateScale = Number.parseFloat(process.env.RATE_LIMIT_SCALE || '1');
+  const rateScale = config.rateLimitScale;
   const perMinute = (max: number): RateLimitRule => scaledRule({ max, windowMs: 60_000 }, rateScale);
   const sweepTimer = setInterval(() => rateLimitStore.sweep(2 * 60 * 60_000), 5 * 60_000);
   sweepTimer.unref();
@@ -108,12 +107,12 @@ async function createApp() {
   registerAnswerRoutes(app);
 
   const server = http.createServer(app);
-  server.headersTimeout = 65_000;
-  server.requestTimeout = 120_000;
+  server.headersTimeout = config.timeouts.serverHeadersMs;
+  server.requestTimeout = config.timeouts.serverRequestMs;
 
   attachLiveBridge(server);
 
-  if (process.env.NODE_ENV !== 'production') {
+  if (!config.isProduction) {
     const { createServer: createViteServer } = await import('vite');
     const hmrDisabled = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
@@ -134,8 +133,8 @@ async function createApp() {
     });
   }
 
-  server.listen(PORT, '0.0.0.0', () => {
-    console.log(`Kestrel Interview Copilot running on http://0.0.0.0:${PORT}`);
+  server.listen(config.port, '0.0.0.0', () => {
+    console.log(`Kestrel Interview Copilot running on http://0.0.0.0:${config.port}`);
     const policy = getAuthPolicy();
     const log = policy.mode === 'enforce' ? console.log : console.error;
     log(`[auth] mode=${policy.mode}: ${policy.reason}`);

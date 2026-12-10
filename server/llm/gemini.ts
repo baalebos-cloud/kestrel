@@ -1,3 +1,5 @@
+import { ProviderCooldownError, ProviderEmptyResponseError, ProviderNotConfiguredError } from '../../src/utils/providerErrors.ts';
+import { config, MODELS } from '../config.ts';
 import { GoogleGenAI } from '@google/genai';
 import { l2Normalize } from '../../src/utils/hybridRetrieval.ts';
 import { ProviderCooldownTracker } from '../../src/utils/modelFailover.ts';
@@ -20,7 +22,7 @@ export async function embedTextsWithGemini(
   const cleanTexts = texts.map((t) => t.trim().slice(0, 4000) || ' ');
   const runEmbed = async (withOutputDim: boolean) => {
     const res = await ai.models.embedContent({
-      model: 'gemini-embedding-2',
+      model: MODELS.embedding,
       contents: cleanTexts,
       config: {
         abortSignal: AbortSignal.timeout(timeoutMs),
@@ -34,13 +36,13 @@ export async function embedTextsWithGemini(
   try {
     const vectors = await runEmbed(true);
     if (vectors.length === cleanTexts.length) {
-      return { vectors, modelUsed: 'gemini-embedding-2' };
+      return { vectors, modelUsed: MODELS.embedding };
     }
   } catch {
     // Fallback without outputDimensionality if unsupported by runtime endpoint
   }
   const vectors = await runEmbed(false);
-  return { vectors, modelUsed: 'gemini-embedding-2' };
+  return { vectors, modelUsed: MODELS.embedding };
 }
 
 export async function embedQueryFastForRetrieval(
@@ -67,7 +69,7 @@ export function hasGeminiKey(): boolean {
 export function getAiClient(apiVersion?: string): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) {
-    throw new Error('GEMINI_API_KEY is not configured in the environment.');
+    throw new ProviderNotConfiguredError('GEMINI_API_KEY is not configured in the environment.');
   }
   const cacheKey = `${apiKey}:${apiVersion || 'default'}`;
   const existing = aiClientCache.get(cacheKey);
@@ -79,7 +81,7 @@ export function getAiClient(apiVersion?: string): GoogleGenAI {
     ...(apiVersion ? { apiVersion } : {}),
     httpOptions: {
       headers: {
-        'User-Agent': 'aistudio-build',
+        'User-Agent': config.userAgent,
       },
     },
   });
@@ -113,7 +115,7 @@ export async function runTextWithGeminiOrFallback(opts: {
         geminiCooldown.recordPrimarySuccess();
         return { text, modelUsed };
       }
-      lastGeminiErr = new Error('Gemini returned empty response');
+      lastGeminiErr = new ProviderEmptyResponseError('Gemini returned empty response');
       geminiCooldown.recordPrimaryFailure(lastGeminiErr, hasExternalFallback);
     } catch (err) {
       if (
@@ -126,9 +128,9 @@ export async function runTextWithGeminiOrFallback(opts: {
       geminiCooldown.recordPrimaryFailure(err, hasExternalFallback);
     }
   } else if (!hasGeminiKey()) {
-    lastGeminiErr = new Error('GEMINI_API_KEY is not configured in the environment.');
+    lastGeminiErr = new ProviderNotConfiguredError('GEMINI_API_KEY is not configured in the environment.');
   } else {
-    lastGeminiErr = new Error('Gemini cooldown active; routing directly to fallback provider.');
+    lastGeminiErr = new ProviderCooldownError('Gemini cooldown active; routing directly to fallback provider.');
   }
 
   if (hasExternalFallback) {
