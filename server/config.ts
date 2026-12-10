@@ -26,6 +26,11 @@ export interface ServerConfig {
   port: number;
   trustProxyHops: number;
   rateLimitScale: number;
+  /**
+   * Shared rate-limit store (Redis / Memorystore). When unset, each instance
+   * keeps its own in-memory budget.
+   */
+  redisUrl: string | undefined;
   datasetCacheMaxBytes: number;
   readerProxyEnabled: boolean;
   /** User-Agent sent to upstream APIs and fetched sites. */
@@ -33,6 +38,8 @@ export interface ServerConfig {
   models: GeminiModels;
   timeouts: {
     serverHeadersMs: number;
+    /** Per-command budget for the Redis rate limiter before it fails open to memory. */
+    redisCommandMs: number;
     /** SIGTERM drain window; keep below the platform's kill deadline (Cloud Run: 10 s). */
     shutdownGraceMs: number;
     serverRequestMs: number;
@@ -126,6 +133,11 @@ export function loadServerConfig(env: Env = process.env): ServerConfig {
     models[key] = value;
   }
 
+  const redisUrl = raw('REDIS_URL');
+  if (redisUrl !== undefined && !/^rediss?:\/\/[^\s]+$/.test(redisUrl)) {
+    problems.push('REDIS_URL must be a redis:// or rediss:// URL');
+  }
+
   const nodeEnv = raw('NODE_ENV') ?? 'development';
   const config: ServerConfig = {
     nodeEnv,
@@ -133,12 +145,14 @@ export function loadServerConfig(env: Env = process.env): ServerConfig {
     port: number('PORT', 3000, { min: 1, max: 65535 }),
     trustProxyHops: number('TRUST_PROXY_HOPS', 1, { min: 0, max: 10 }),
     rateLimitScale: number('RATE_LIMIT_SCALE', 1, { min: 0.01, max: 100, integer: false }),
+    redisUrl,
     datasetCacheMaxBytes: number('DATASET_CACHE_MAX_MB', 256, { min: 1, max: 16384 }) * 1024 * 1024,
     readerProxyEnabled: flag('READER_PROXY_ENABLED', true),
     userAgent: 'kestrel-interview-copilot',
     models,
     timeouts: {
       serverHeadersMs: 65_000,
+      redisCommandMs: number('REDIS_COMMAND_TIMEOUT_MS', 250, { min: 20, max: 5000 }),
       shutdownGraceMs: number('SHUTDOWN_GRACE_MS', 8000, { min: 0, max: 600_000 }),
       serverRequestMs: 120_000,
       pageFetchMs: number('PAGE_FETCH_TIMEOUT_MS', 7000, { min: 500, max: 60_000 }),

@@ -1,12 +1,12 @@
 /**
  * Per-principal token-bucket rate limiting.
  *
- * The in-memory store is correct for a single instance. When the service is
- * scaled horizontally (e.g. Cloud Run max-instances > 1) each instance enforces
- * its own budget; swap `RateLimitStore` for a Redis/Memorystore implementation
- * to get a shared, exact budget.
+ * The in-memory store is correct for a single instance. With more than one
+ * instance, set REDIS_URL so `RedisTokenBucketStore` (redisRateLimiter.ts)
+ * enforces one shared budget across all of them.
  */
 import type { RequestHandler, Request } from 'express';
+import { rateLimitRejections } from './metrics.ts';
 
 export interface RateLimitRule {
   /** Bucket capacity: the burst allowance and the steady-state budget per window. */
@@ -23,7 +23,7 @@ export interface RateLimitDecision {
 }
 
 export interface RateLimitStore {
-  consume(key: string, rule: RateLimitRule, now?: number): RateLimitDecision;
+  consume(key: string, rule: RateLimitRule, now?: number): RateLimitDecision | Promise<RateLimitDecision>;
 }
 
 interface Bucket {
@@ -93,14 +93,21 @@ export function rateLimit(
   rule: RateLimitRule,
   keyFn: (req: Request) => string = principalKey
 ): RequestHandler {
-  return (req, res, next) => {
-    const decision = store.consume(`${name}:${keyFn(req)}`, rule);
+  return async (req, res, next) => {
+    let decision: RateLimitDecision;
+    try {
+      decision = await store.consume(`${name}:${keyFn(req)}`, rule);
+    } catch (err) {
+      next(err);
+      return;
+    }
     res.setHeader('RateLimit-Limit', String(decision.limit));
     res.setHeader('RateLimit-Remaining', String(decision.remaining));
     if (decision.allowed) {
       next();
       return;
     }
+    rateLimitRejections.inc({ budget: name });
     const retryAfterSec = Math.max(1, Math.ceil(decision.retryAfterMs / 1000));
     res.setHeader('Retry-After', String(retryAfterSec));
     res.status(429).json({
