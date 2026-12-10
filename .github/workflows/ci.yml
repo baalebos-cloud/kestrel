@@ -45,9 +45,9 @@ jobs:
         run: bun run build
 
       - name: Bundle size budget
-        # Current main bundle is ~1.0 MB; fail on regressions while code-splitting lands.
+        # Main bundle is ~450 KB after code-splitting (tabs + Firestore deferred); fail on regressions.
         run: |
-          max_kb=1150
+          max_kb=600
           size_kb=$(( $(find dist/assets -name 'index-*.js' -exec stat -c%s {} + | sort -n | tail -1) / 1024 ))
           echo "Main JS bundle: ${size_kb} KB (budget ${max_kb} KB)"
           if [ "$size_kb" -gt "$max_kb" ]; then
