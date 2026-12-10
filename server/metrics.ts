@@ -56,6 +56,19 @@ export const liveSessionsActive = new Gauge({
 });
 
 /** Record API latency keyed by the matched route template (never the raw URL). */
+export const rateLimitRejections = new Counter({
+  name: 'rate_limit_rejections_total',
+  help: 'Requests rejected with 429, by budget name.',
+  labelNames: ['budget'] as const,
+  registers: [registry],
+});
+
+export const rateLimitBackendErrors = new Counter({
+  name: 'rate_limit_backend_errors_total',
+  help: 'Redis rate-limit calls that failed or timed out and were decided by the local fallback.',
+  registers: [registry],
+});
+
 export const httpMetricsMiddleware: RequestHandler = (req, res, next) => {
   if (!req.path.startsWith('/api/')) {
     next();

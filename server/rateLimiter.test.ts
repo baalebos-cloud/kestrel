@@ -62,20 +62,31 @@ describe('rateLimit middleware', () => {
     return { res, headers };
   }
 
-  it('returns 429 with Retry-After once the budget is spent, keyed by uid', () => {
+  it('returns 429 with Retry-After once the budget is spent, keyed by uid', async () => {
     const mw = rateLimit(new MemoryTokenBucketStore(), 'test', { max: 1, windowMs: 60_000 });
     const req = { authUid: 'user-1', ip: '1.2.3.4', socket: {} } as unknown as Request;
 
     let nextCalls = 0;
     const first = mockRes();
-    mw(req, first.res as unknown as Response, () => nextCalls++);
+    await mw(req, first.res as unknown as Response, () => nextCalls++);
     assert.equal(nextCalls, 1);
 
     const second = mockRes();
-    mw(req, second.res as unknown as Response, () => nextCalls++);
+    await mw(req, second.res as unknown as Response, () => nextCalls++);
     assert.equal(nextCalls, 1);
     assert.equal(second.res.statusCode, 429);
     assert.equal(second.headers['Retry-After'], '60');
+  });
+
+  it('passes store errors to next() instead of hanging the request', async () => {
+    const failing = { consume: async () => Promise.reject(new Error('boom')) };
+    const mw = rateLimit(failing, 'test', { max: 1, windowMs: 60_000 });
+    const req = { ip: '1.2.3.4', socket: {} } as unknown as Request;
+    let forwarded: unknown;
+    await mw(req, mockRes().res as unknown as Response, (err?: unknown) => {
+      forwarded = err;
+    });
+    assert.ok(forwarded instanceof Error);
   });
 
   it('keys anonymous callers by IP', () => {

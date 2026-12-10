@@ -10,7 +10,12 @@ import {
   rateLimit,
   scaledRule,
   type RateLimitRule,
+  type RateLimitStore,
 } from './server/rateLimiter.ts';
+import { createRedisRateLimitStore } from './server/redisRateLimiter.ts';
+
+/** Run after connections drain on SIGTERM (e.g. closing the Redis client). */
+const shutdownTasks: Array<() => Promise<void>> = [];
 import { getConfiguredFallbackProviders } from './src/utils/llmFallback.ts';
 import { PROJECT_ROOT } from './server/runtime.ts';
 import { getAuthPolicy, requireFirebaseAuth } from './server/auth.ts';
@@ -132,10 +137,18 @@ async function createApp() {
 
   // Per-user (or per-IP when auth is disabled in dev) budgets on every paid AI
   // route. RATE_LIMIT_SCALE multiplies all budgets (e.g. 2 doubles them).
-  const rateLimitStore = new MemoryTokenBucketStore();
+  // REDIS_URL set: one shared budget across all instances (falls back to the
+  // local bucket while Redis is unreachable). Unset: per-instance budgets.
+  const redisStore = config.redisUrl
+    ? createRedisRateLimitStore(config.redisUrl, config.timeouts.redisCommandMs)
+    : undefined;
+  const localStore = redisStore?.fallback ?? new MemoryTokenBucketStore();
+  const rateLimitStore: RateLimitStore = redisStore ?? localStore;
+  logger.info({ event: 'rate_limit_backend', backend: redisStore ? 'redis' : 'memory' }, 'rate limiter configured');
+  if (redisStore) shutdownTasks.push(() => redisStore.close());
   const rateScale = config.rateLimitScale;
   const perMinute = (max: number): RateLimitRule => scaledRule({ max, windowMs: 60_000 }, rateScale);
-  const sweepTimer = setInterval(() => rateLimitStore.sweep(2 * 60 * 60_000), 5 * 60_000);
+  const sweepTimer = setInterval(() => localStore.sweep(2 * 60 * 60_000), 5 * 60_000);
   sweepTimer.unref();
 
   const routeBudgets: Array<[string[], string, RateLimitRule]> = [
@@ -217,6 +230,7 @@ function installShutdownHandlers(server: http.Server): void {
     server.closeIdleConnections();
     const { forced } = await drainer.drain(config.timeouts.shutdownGraceMs);
     server.closeAllConnections();
+    await Promise.allSettled(shutdownTasks.map((task) => task()));
     logger.info(
       { event: 'shutdown_complete', signal, forced, durationMs: Date.now() - started },
       'shutdown complete'

@@ -59,4 +59,15 @@ describe('loadServerConfig', () => {
     const cfg = loadServerConfig({});
     assert.ok(Object.isFrozen(cfg));
   });
+
+  it('accepts redis:// and rediss:// URLs and rejects others without echoing them', () => {
+    assert.equal(loadServerConfig({}).redisUrl, undefined);
+    assert.equal(loadServerConfig({ REDIS_URL: 'redis://10.0.0.3:6379' }).redisUrl, 'redis://10.0.0.3:6379');
+    assert.equal(loadServerConfig({ REDIS_URL: 'rediss://:pw@host:6378/0' }).redisUrl, 'rediss://:pw@host:6378/0');
+    assert.equal(loadServerConfig({}).timeouts.redisCommandMs, 250);
+    assert.throws(
+      () => loadServerConfig({ REDIS_URL: 'http://user:secret@host' }),
+      (err: Error) => err.message.includes('REDIS_URL') && !err.message.includes('secret')
+    );
+  });
 });
