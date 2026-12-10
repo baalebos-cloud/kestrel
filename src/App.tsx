@@ -86,7 +86,7 @@ import { isSampleDatasetEntry } from './utils/personalDataset';
 import { getQuickPromptsForEngagement } from './utils/consultingPrep';
 import { computeResumeJobOverlap } from './utils/jobDescription';
 import { DEFAULT_TOGGLE_SHORTCUT, matchesShortcut } from './utils/shortcutMatcher';
-import { useLiveTranscription } from './hooks/useAudioPipeline';
+import { supportsTabAudioCapture, useLiveTranscription } from './hooks/useAudioPipeline';
 import { useOnlineStatus } from './hooks/usePWAInstall';
 import { AuthGateScreen } from './components/AuthGateScreen';
 import { StealthOverlayHud } from './components/StealthOverlayHud';
@@ -1274,6 +1274,8 @@ export default function App() {
     void requestAnswerForQuestion(question);
   };
 
+  const canCaptureTabAudio = supportsTabAudioCapture();
+
   const togglePrimaryListening = () => {
     setErrorNotice(null);
     if (liveAudio.isListening) {
@@ -1315,7 +1317,7 @@ export default function App() {
     return (
       <div
         id="cloaked-scratchpad-view"
-        className="min-h-screen bg-[#090C10] text-slate-200 flex flex-col"
+        className="min-h-screen bg-[#090C10] text-slate-200 flex flex-col pt-safe pb-safe px-safe"
       >
         <div className="mx-auto flex w-full max-w-4xl flex-1 flex-col px-6 py-8">
           <div className="flex items-center justify-between border-b border-slate-800/80 pb-3">
@@ -1343,9 +1345,10 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen bg-[#090C10] text-[#F3F6FA] pb-20 md:pb-8">
+    <div className="min-h-screen bg-[#090C10] text-[#F3F6FA] pb-mobile-nav md:pb-8">
       {/* Top Bar Contract: [Brand] — [4 Nav Links] — [1 Primary Action] */}
-      <header className="sticky top-0 z-30 border-b border-slate-800/90 bg-[#090C10]/90 backdrop-blur-md">
+      {/* pt-safe/px-safe keep the header (and Start Listening) clear of the iOS status bar / notch */}
+      <header className="sticky top-0 z-30 border-b border-slate-800/90 bg-[#090C10]/90 backdrop-blur-md pt-safe px-safe">
         <div className="mx-auto flex h-[54px] max-w-7xl items-center justify-between gap-8 px-4 sm:px-6">
           {/* Zone 1: Single-element Brand Wordmark */}
           <button
@@ -1649,8 +1652,13 @@ export default function App() {
                     type="button"
                     aria-label="Capture Call Audio"
                     onClick={() => void liveAudio.startListening('tab')}
-                    className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-[#090C10] px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:border-slate-600 sm:px-3"
-                    title="Capture caller audio directly from Zoom/Meet/Teams browser tab"
+                    disabled={!canCaptureTabAudio}
+                    className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg border border-slate-700 bg-[#090C10] px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:border-slate-600 disabled:cursor-not-allowed disabled:opacity-40 sm:px-3"
+                    title={
+                      canCaptureTabAudio
+                        ? 'Capture caller audio directly from Zoom/Meet/Teams browser tab'
+                        : 'Call/tab audio capture needs desktop Chrome or Edge. On mobile, use Start Listening (microphone).'
+                    }
                   >
                     <MonitorSpeaker className="h-3.5 w-3.5 shrink-0 text-sky-400" />
                     <span className="truncate sm:hidden">Call</span>
@@ -2044,7 +2052,7 @@ export default function App() {
       {/* Mobile Bottom Thumb-Zone Navigation (44px+ hitboxes, <=15% sticky height cap) */}
       <nav
         aria-label="Mobile Navigation"
-        className="fixed bottom-0 left-0 right-0 z-30 grid h-[60px] grid-cols-5 items-center border-t border-slate-800 bg-[#090C10]/95 backdrop-blur-md pb-safe md:hidden"
+        className="fixed bottom-0 left-0 right-0 z-30 grid h-mobile-nav grid-cols-5 items-center border-t border-slate-800 bg-[#090C10]/95 backdrop-blur-md pb-safe px-safe md:hidden"
       >
         {(
           [

@@ -188,7 +188,7 @@ export const CoachingChatPanel: React.FC<CoachingChatPanelProps> = ({
   };
 
   return (
-    <div className="flex h-[calc(100vh-220px)] min-h-[460px] flex-col rounded-xl border border-slate-800 bg-[#11161E]">
+    <div className="flex h-[calc(100dvh-220px)] min-h-[460px] flex-col rounded-xl border border-slate-800 bg-[#11161E]">
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 px-4 py-3">
         <div>

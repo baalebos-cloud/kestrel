@@ -15,7 +15,7 @@ export const AuthGateScreen: React.FC<AuthGateScreenProps> = ({
   error,
 }) => {
   return (
-    <div className="min-h-screen bg-[#090C10] text-[#F3F6FA] flex flex-col justify-between px-4 py-8 sm:px-8">
+    <div className="min-h-screen bg-[#090C10] text-[#F3F6FA] flex flex-col justify-between px-4 pt-[calc(2rem+env(safe-area-inset-top,0px))] pb-[calc(2rem+env(safe-area-inset-bottom,0px))] sm:px-8">
       <header className="mx-auto flex w-full max-w-4xl items-center justify-between border-b border-slate-800/80 pb-4">
         <span className="font-display text-lg font-bold tracking-tight text-white">Kestrel</span>
         <span className="font-mono text-xs text-slate-400">Multi-User Private Vaults</span>
